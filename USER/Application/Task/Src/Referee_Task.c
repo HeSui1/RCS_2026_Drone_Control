@@ -277,11 +277,9 @@ void Referee_Task(void const * argument)
 {
     /* USER CODE BEGIN Referee_Task */
 
-//    // 假设在任务启动前，或者这里，你声明了一个 Referee_Interactive_info_t 变量
-//    // 你需要确保它在生命周期内有效，通常建议把它作为一个全局变量。
-////    // 为了防止空指针，这里必须先初始化它。
-//			UITaskInit(&Robot_UI_State);
-//	
+    // Bind task-local accessors before dereferencing referee/UI state.
+    UITaskInit(&Robot_UI_State);
+
 	// 如果你是离线测试（没连主裁判系统），必须保留这句强行声明身份
     referee_recv_info->robot_status.robot_id = 6;
     DeterminRobotID(); 

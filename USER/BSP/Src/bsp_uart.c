@@ -18,24 +18,34 @@
 #include "Referee_System.h"
 #include "VT03.h"
 #include "cmsis_os.h"
+#include "controller.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define PID_AUTOTUNE_RX_DMA_BUF_LEN 128U
+#define PID_AUTOTUNE_RX_BUF_LEN 96U
+
+__attribute__((section (".AXI_SRAM"), aligned(32)))
+static uint8_t PID_AutoTune_MultiRx_Buf[2][PID_AUTOTUNE_RX_DMA_BUF_LEN];
 
 /**
- * @brief ²ÃÅÐÏµÍ³Êý¾Ý·¢ËÍº¯Êý (ÊÊÅäÄãµÄ¹¤³Ì)
- * @param send   Òª·¢ËÍµÄÊý¾ÝÊ×µØÖ·
- * @param tx_len ·¢ËÍ³¤¶È
+ * @brief ï¿½ï¿½ï¿½ï¿½ÏµÍ³ï¿½ï¿½ï¿½Ý·ï¿½ï¿½Íºï¿½ï¿½ï¿½ (ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ä¹ï¿½ï¿½ï¿½)
+ * @param send   Òªï¿½ï¿½ï¿½Íµï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×µï¿½Ö·
+ * @param tx_len ï¿½ï¿½ï¿½Í³ï¿½ï¿½ï¿½
  */
 void RefereeSend(uint8_t *send, uint16_t tx_len)
 {
-	/* 1. Ê¹ÓÃ HAL ¿âµÄ DMA ·¢ËÍº¯ÊýÌæ´úÔ­×÷ÕßµÄÃæÏò¶ÔÏó BSP */
-	// ×¢Òâ£ºÕâÀï¼ÙÉèÄãÁ¬½ÓµçÔ´¹ÜÀíÄ£¿é/²ÃÅÐÏµÍ³µÄ´®¿ÚÊÇ huart1
+	/* 1. Ê¹ï¿½ï¿½ HAL ï¿½ï¿½ï¿½ DMA ï¿½ï¿½ï¿½Íºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ô­ï¿½ï¿½ï¿½ßµï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ BSP */
+	// ×¢ï¿½â£ºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Óµï¿½Ô´ï¿½ï¿½ï¿½ï¿½Ä£ï¿½ï¿½/ï¿½ï¿½ï¿½ï¿½ÏµÍ³ï¿½Ä´ï¿½ï¿½ï¿½ï¿½ï¿½ huart1
 	
 HAL_StatusTypeDef status = HAL_UART_Transmit(&huart1, send, tx_len, 1000);
     
     if (status != HAL_OK) {
-        __NOP(); // ¶Ïµã
+        __NOP(); // ï¿½Ïµï¿½
     }
 	
-	/* 2. ±£ÁôÔ­×÷ÕßµÄÑÓÊ±Âß¼­£¬·ÀÖ¹·¢°ü¹ý¿ìµ¼ÖÂ´ø¿í³¬ÏÞ»ò±»·þÎñÆ÷ÌßÏÂÏß */
+	/* 2. ï¿½ï¿½ï¿½ï¿½Ô­ï¿½ï¿½ï¿½ßµï¿½ï¿½ï¿½Ê±ï¿½ß¼ï¿½ï¿½ï¿½ï¿½ï¿½Ö¹ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ìµ¼ï¿½Â´ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Þ»ò±»·ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ */
 	osDelay(115);
 }
 
@@ -73,6 +83,309 @@ void USART_Vofa_Justfloat_Transmit(float SendValue1,float SendValue2,float SendV
 
 }
 
+void USART_PID_AutoTune_Transmit(uint32_t timestamp_ms,
+                                 float setpoint,
+                                 float input_value,
+                                 float pwm_output,
+                                 float error,
+                                 float angle_kp,
+                                 float angle_ki,
+                                 float angle_kd,
+                                 float speed_kp,
+                                 float speed_ki,
+                                 float speed_kd)
+{
+    char tx_buf[160];
+    int len = snprintf(tx_buf,
+                       sizeof(tx_buf),
+                       "%lu,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\r\n",
+                       (unsigned long)timestamp_ms,
+                       (double)setpoint,
+                       (double)input_value,
+                       (double)pwm_output,
+                       (double)error,
+                       (double)angle_kp,
+                       (double)angle_ki,
+                       (double)angle_kd,
+                       (double)speed_kp,
+                       (double)speed_ki,
+                       (double)speed_kd);
+
+    if (len <= 0)
+    {
+        return;
+    }
+
+    if (len >= (int)sizeof(tx_buf))
+    {
+        len = sizeof(tx_buf) - 1;
+        tx_buf[len - 1] = '\n';
+    }
+
+    HAL_UART_Transmit(&huart10, (uint8_t *)tx_buf, (uint16_t)len, 10);
+}
+
+static PIDInstance *g_primary_pid = NULL;
+static PIDInstance *g_secondary_pid = NULL;
+USART_PID_AutoTune_State_t g_pid_autotune_state;
+static char g_pid_autotune_rx_buf[PID_AUTOTUNE_RX_BUF_LEN];
+static uint16_t g_pid_autotune_rx_len = 0U;
+static uint8_t g_pid_autotune_rx_overflow = 0U;
+
+static void USART_PID_AutoTune_ClearPidState(PIDInstance *pid)
+{
+    if (pid == NULL)
+    {
+        return;
+    }
+
+    pid->Measure = 0.0f;
+    pid->Last_Measure = 0.0f;
+    pid->Err = 0.0f;
+    pid->Last_Err = 0.0f;
+    pid->Last_ITerm = 0.0f;
+    pid->Pout = 0.0f;
+    pid->Iout = 0.0f;
+    pid->Dout = 0.0f;
+    pid->ITerm = 0.0f;
+    pid->Output = 0.0f;
+    pid->Last_Output = 0.0f;
+    pid->Last_Dout = 0.0f;
+    pid->Ref = 0.0f;
+    pid->dt = 0.0f;
+    pid->ERRORHandler.ERRORCount = 0U;
+    pid->ERRORHandler.ERRORType = PID_ERROR_NONE;
+    DWT_GetDeltaT(&pid->DWT_CNT);
+}
+
+static uint8_t USART_PID_AutoTune_ParseTriple(const char *params,
+                                              PID_AutoTune_Gains_t *gains)
+{
+    const char *p_ptr;
+    const char *i_ptr;
+    const char *d_ptr;
+
+    if ((params == NULL) || (gains == NULL))
+    {
+        return 0U;
+    }
+
+    p_ptr = strstr(params, "P:");
+    i_ptr = strstr(params, "I:");
+    d_ptr = strstr(params, "D:");
+    if ((p_ptr == NULL) || (i_ptr == NULL) || (d_ptr == NULL))
+    {
+        return 0U;
+    }
+
+    gains->p = strtof(p_ptr + 2, NULL);
+    gains->i = strtof(i_ptr + 2, NULL);
+    gains->d = strtof(d_ptr + 2, NULL);
+    return 1U;
+}
+
+static void USART_PID_AutoTune_ReplyLine(const char *line)
+{
+    if (line == NULL)
+    {
+        return;
+    }
+
+    HAL_UART_Transmit(&huart10, (uint8_t *)line, (uint16_t)strlen(line), 20);
+}
+
+static void USART_PID_AutoTune_HandleLine(const char *line)
+{
+    PID_AutoTune_Gains_t gains;
+    char reply_buf[128];
+
+    if ((line == NULL) || (line[0] == '\0'))
+    {
+        return;
+    }
+
+    if (strcmp(line, "STATUS") == 0)
+    {
+        g_pid_autotune_state.status_requested = 1U;
+        USART_PID_AutoTune_SendStatus();
+        return;
+    }
+
+    if (strncmp(line, "SET2 ", 5) == 0)
+    {
+        if (USART_PID_AutoTune_ParseTriple(line + 5, &gains) == 0U)
+        {
+            USART_PID_AutoTune_ReplyLine("# ERROR: SET2 format invalid\n");
+            return;
+        }
+
+        g_pid_autotune_state.secondary_pid = gains;
+        g_pid_autotune_state.secondary_updated = 1U;
+
+        if (g_secondary_pid != NULL)
+        {
+            g_secondary_pid->Kp = gains.p;
+            g_secondary_pid->Ki = gains.i;
+            g_secondary_pid->Kd = gains.d;
+            USART_PID_AutoTune_ClearPidState(g_secondary_pid);
+        }
+
+        snprintf(reply_buf,
+                 sizeof(reply_buf),
+                 "# PID2 Updated: P=%.3f I=%.3f D=%.3f\n",
+                 (double)gains.p,
+                 (double)gains.i,
+                 (double)gains.d);
+        USART_PID_AutoTune_ReplyLine(reply_buf);
+        return;
+    }
+
+    if (strncmp(line, "SET ", 4) == 0)
+    {
+        if (USART_PID_AutoTune_ParseTriple(line + 4, &gains) == 0U)
+        {
+            USART_PID_AutoTune_ReplyLine("# ERROR: SET format invalid\n");
+            return;
+        }
+
+        g_pid_autotune_state.primary_pid = gains;
+        g_pid_autotune_state.primary_updated = 1U;
+
+        if (g_primary_pid != NULL)
+        {
+            g_primary_pid->Kp = gains.p;
+            g_primary_pid->Ki = gains.i;
+            g_primary_pid->Kd = gains.d;
+            USART_PID_AutoTune_ClearPidState(g_primary_pid);
+        }
+
+        snprintf(reply_buf,
+                 sizeof(reply_buf),
+                 "# PID Updated: P=%.3f I=%.3f D=%.3f\n",
+                 (double)gains.p,
+                 (double)gains.i,
+                 (double)gains.d);
+        USART_PID_AutoTune_ReplyLine(reply_buf);
+        return;
+    }
+
+    USART_PID_AutoTune_ReplyLine("# ERROR: unsupported command\n");
+}
+
+void USART_PID_AutoTune_BindPrimaryPID(void *pid)
+{
+    g_primary_pid = (PIDInstance *)pid;
+    if (g_primary_pid != NULL)
+    {
+        g_pid_autotune_state.primary_pid.p = g_primary_pid->Kp;
+        g_pid_autotune_state.primary_pid.i = g_primary_pid->Ki;
+        g_pid_autotune_state.primary_pid.d = g_primary_pid->Kd;
+    }
+}
+
+void USART_PID_AutoTune_BindSecondaryPID(void *pid)
+{
+    g_secondary_pid = (PIDInstance *)pid;
+    if (g_secondary_pid != NULL)
+    {
+        g_pid_autotune_state.secondary_pid.p = g_secondary_pid->Kp;
+        g_pid_autotune_state.secondary_pid.i = g_secondary_pid->Ki;
+        g_pid_autotune_state.secondary_pid.d = g_secondary_pid->Kd;
+    }
+}
+
+void USART_PID_AutoTune_ResetRxParser(void)
+{
+    g_pid_autotune_rx_len = 0U;
+    g_pid_autotune_rx_overflow = 0U;
+    memset(g_pid_autotune_rx_buf, 0, sizeof(g_pid_autotune_rx_buf));
+}
+
+void USART_PID_AutoTune_ProcessByte(uint8_t byte)
+{
+    if (byte == '\r')
+    {
+        return;
+    }
+
+    if (byte != '\n')
+    {
+        if (g_pid_autotune_rx_overflow == 0U)
+        {
+            if (g_pid_autotune_rx_len < (PID_AUTOTUNE_RX_BUF_LEN - 1U))
+            {
+                g_pid_autotune_rx_buf[g_pid_autotune_rx_len++] = (char)byte;
+            }
+            else
+            {
+                g_pid_autotune_rx_overflow = 1U;
+            }
+        }
+        return;
+    }
+
+    if (g_pid_autotune_rx_overflow != 0U)
+    {
+        USART_PID_AutoTune_ReplyLine("# ERROR: command too long\n");
+        USART_PID_AutoTune_ResetRxParser();
+        return;
+    }
+
+    g_pid_autotune_rx_buf[g_pid_autotune_rx_len] = '\0';
+    USART_PID_AutoTune_HandleLine(g_pid_autotune_rx_buf);
+    USART_PID_AutoTune_ResetRxParser();
+}
+
+void USART_PID_AutoTune_ProcessBuffer(const uint8_t *data, uint16_t len)
+{
+    uint16_t i;
+
+    if (data == NULL)
+    {
+        return;
+    }
+
+    for (i = 0U; i < len; ++i)
+    {
+        USART_PID_AutoTune_ProcessByte(data[i]);
+    }
+}
+
+void USART_PID_AutoTune_SendStatus(void)
+{
+    char reply_buf[160];
+
+    if (g_primary_pid != NULL)
+    {
+        g_pid_autotune_state.primary_pid.p = g_primary_pid->Kp;
+        g_pid_autotune_state.primary_pid.i = g_primary_pid->Ki;
+        g_pid_autotune_state.primary_pid.d = g_primary_pid->Kd;
+    }
+
+    if (g_secondary_pid != NULL)
+    {
+        g_pid_autotune_state.secondary_pid.p = g_secondary_pid->Kp;
+        g_pid_autotune_state.secondary_pid.i = g_secondary_pid->Ki;
+        g_pid_autotune_state.secondary_pid.d = g_secondary_pid->Kd;
+    }
+
+    snprintf(reply_buf,
+             sizeof(reply_buf),
+             "# STATUS: P=%.3f I=%.3f D=%.3f P2=%.3f I2=%.3f D2=%.3f\n",
+             (double)g_pid_autotune_state.primary_pid.p,
+             (double)g_pid_autotune_state.primary_pid.i,
+             (double)g_pid_autotune_state.primary_pid.d,
+             (double)g_pid_autotune_state.secondary_pid.p,
+             (double)g_pid_autotune_state.secondary_pid.i,
+             (double)g_pid_autotune_state.secondary_pid.d);
+    USART_PID_AutoTune_ReplyLine(reply_buf);
+}
+
+const USART_PID_AutoTune_State_t *USART_PID_AutoTune_GetState(void)
+{
+    return &g_pid_autotune_state;
+}
+
 static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
 
 static void USER_USART2_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
@@ -94,6 +407,11 @@ void BSP_USART_Init(void){
 	USART_RxDMA_MultiBuffer_Init(&huart7, (uint32_t *)VT03_MultiRx_Buf[0], (uint32_t *)VT03_MultiRx_Buf[1], VT03_RX_BUF_NUM);
 	
 	USART_RxDMA_MultiBuffer_Init(&huart5,(uint32_t *)SBUS_MultiRx_Buf[0],(uint32_t *)SBUS_MultiRx_Buf[1],SBUS_RX_BUF_NUM);
+
+	USART_RxDMA_MultiBuffer_Init(&huart10,
+	                             (uint32_t *)PID_AutoTune_MultiRx_Buf[0],
+	                             (uint32_t *)PID_AutoTune_MultiRx_Buf[1],
+	                             PID_AUTOTUNE_RX_DMA_BUF_LEN);
 
 }
 
@@ -223,12 +541,12 @@ static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 //        /* Reset the receive count (VT03_RX_BUF_NUM = 21) */
 //        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM * 2);
 
-//        /* ÑÏ¸ñÅÐ¶ÏÊý¾Ý³¤¶ÈÊÇ·ñÎª 21 ×Ö½Ú */
+//        /* ï¿½Ï¸ï¿½ï¿½Ð¶ï¿½ï¿½ï¿½ï¿½Ý³ï¿½ï¿½ï¿½ï¿½Ç·ï¿½Îª 21 ï¿½Ö½ï¿½ */
 //        if(Size == VT03_RX_BUF_NUM)
 //        {
-//            // ÇåÀí D-Cache ±£Ö¤¶ÁÈ¡µ½µÄÊÇ DMA ¸Õ°áÔË½ø RAM µÄÐÂÏÊÊý¾Ý
+//            // ï¿½ï¿½ï¿½ï¿½ D-Cache ï¿½ï¿½Ö¤ï¿½ï¿½È¡ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ DMA ï¿½Õ°ï¿½ï¿½Ë½ï¿½ RAM ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 //            SCB_InvalidateDCache_by_Addr((uint32_t *)VT03_MultiRx_Buf[0], 32); 
-//            // ´«Èë¸Õ²ÅÐ´ºÃµÄ½âÎöº¯Êý
+//            // ï¿½ï¿½ï¿½ï¿½Õ²ï¿½Ð´ï¿½ÃµÄ½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 //            VT03_Parse(VT03_MultiRx_Buf[0]);
 //        }
 //    }
@@ -264,7 +582,7 @@ static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 				
 				  if(Size >= 10){
 						
-						// === ÐÂÔö£ºÇåÀí D-Cache (×¢Òâ³¤¶ÈÊÇ 160) ===
+						// === ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ D-Cache (×¢ï¿½â³¤ï¿½ï¿½ï¿½ï¿½ 160) ===
             SCB_InvalidateDCache_by_Addr((uint32_t *)Referee_System_Info_MultiRx_Buf[0], 160);
 						
 						    Referee_System_Frame_Update(Referee_System_Info_MultiRx_Buf[0]);
@@ -283,7 +601,7 @@ static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 				
 		    if(Size >= 10){
         
-						// === ÐÂÔö£ºÇåÀí D-Cache (×¢Òâ³¤¶ÈÊÇ 160) ===
+						// === ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ D-Cache (×¢ï¿½â³¤ï¿½ï¿½ï¿½ï¿½ 160) ===
             SCB_InvalidateDCache_by_Addr((uint32_t *)Referee_System_Info_MultiRx_Buf[1], 160);
 					
 			         Referee_System_Frame_Update(Referee_System_Info_MultiRx_Buf[1]);
@@ -339,8 +657,32 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
   * @retval None
   */
 static void USER_USART10_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
+    if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
+    {
+        __HAL_DMA_DISABLE(huart->hdmarx);
+        ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN * 2U);
 
-	
+        if ((Size > 0U) && (Size <= PID_AUTOTUNE_RX_DMA_BUF_LEN))
+        {
+            SCB_InvalidateDCache_by_Addr((uint32_t *)PID_AutoTune_MultiRx_Buf[0], PID_AUTOTUNE_RX_DMA_BUF_LEN);
+            USART_PID_AutoTune_ProcessBuffer(PID_AutoTune_MultiRx_Buf[0], Size);
+            memset(PID_AutoTune_MultiRx_Buf[0], 0, PID_AUTOTUNE_RX_DMA_BUF_LEN);
+        }
+    }
+    else
+    {
+        __HAL_DMA_DISABLE(huart->hdmarx);
+        ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN * 2U);
+
+        if ((Size > 0U) && (Size <= PID_AUTOTUNE_RX_DMA_BUF_LEN))
+        {
+            SCB_InvalidateDCache_by_Addr((uint32_t *)PID_AutoTune_MultiRx_Buf[1], PID_AUTOTUNE_RX_DMA_BUF_LEN);
+            USART_PID_AutoTune_ProcessBuffer(PID_AutoTune_MultiRx_Buf[1], Size);
+            memset(PID_AutoTune_MultiRx_Buf[1], 0, PID_AUTOTUNE_RX_DMA_BUF_LEN);
+        }
+    }
 }
 
 /**
@@ -391,6 +733,12 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,uint16_t Size)
 		 
         USER_UART7_RxHandler(huart, Size);
 		 
+    }
+
+	 if(huart == &huart10){
+
+        USER_USART10_RxHandler(huart, Size);
+
     }
 	
    huart->ReceptionType = HAL_UART_RECEPTION_TOIDLE;

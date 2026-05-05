@@ -177,11 +177,12 @@ void GimbalInit()
 /* 机器人云台控制核心任务,后续考虑只保留IMU控制,不再需要电机的反馈 */
 void GimbalTask()
 {
-		pitch_target_rad =pitch_dm_motor->Data.Position-(gimbal_cmd_recv.pitch * -0.0174533f-gimba_IMU_data->Pitch * 0.0174533f);//gimbal_cmd_recv.pitch * 0.0174533f;// gimbal_cmd_recv.pitch * 0.0174533f  ;//-(gimba_IMU_data->Pitch * 0.0174533f-pitch_dm_motor->Data.Position);
-  float pitch_target_deg = -gimbal_cmd_recv.pitch;  
 	// 获取云台控制数据
     // 后续增加未收到数据的处理
     SubGetMessage(gimbal_sub, &gimbal_cmd_recv);
+		pitch_target_rad = gimbal_cmd_recv.pitch;
+  float yaw_target_deg = gimbal_cmd_recv.yaw * RadiansToDegrees;
+  float pitch_target_deg = gimbal_cmd_recv.pitch * RadiansToDegrees;
 
 
     switch (gimbal_cmd_recv.gimbal_mode)
@@ -202,7 +203,7 @@ void GimbalTask()
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
 
-        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
+        DJIMotorSetRef(yaw_motor, yaw_target_deg); // 控制链统一使用rad，到电机层再转换为deg
 
         if (pitch_dm_motor->Data.State != 1) {
             
@@ -224,7 +225,7 @@ void GimbalTask()
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
 
 
-        DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
+        DJIMotorSetRef(yaw_motor, yaw_target_deg); // 控制链统一使用rad，到电机层再转换为deg
 
 
         if (pitch_dm_motor->Data.State != 1) {
@@ -246,8 +247,8 @@ void GimbalTask()
     gimbal_feedback_data.gimbal_imu_data = *gimba_IMU_data;
     gimbal_feedback_data.yaw_motor_single_round_angle = yaw_motor->measure.angle_single_round;
 
-    USART_Vofa_Justfloat_Transmit(-gimbal_cmd_recv.pitch, 
-                                  gimba_IMU_data->Pitch, 
+    USART_Vofa_Justfloat_Transmit(gimbal_cmd_recv.pitch, 
+                                  gimba_IMU_data->PitchRad, 
                                   pitch_dm_motor->Data.Velocity);
     // 推送消息
     PubPushMessage(gimbal_pub, (void *)&gimbal_feedback_data);

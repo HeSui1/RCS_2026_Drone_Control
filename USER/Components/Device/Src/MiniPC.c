@@ -15,13 +15,17 @@
 /* Includes ------------------------------------------------------------------*/
 #include "MiniPC.h"
 #include "usbd_cdc_if.h"
+#include "bsp_dwt.h"
 #include "CRC.h"       // 引入工程原有的官方 CRC 库
 #include <string.h>    // 需要用到 memcpy
+
+#define MINIPC_TX_INTERVAL_MS 5U
 
 
 // 实例化全局变量
 GimbalToVision_t gimbal_tx_data;
 VisionToGimbal_t vision_rx_data;
+static uint32_t last_minipc_tx_ms = 0U;
 
 
 
@@ -31,6 +35,13 @@ VisionToGimbal_t vision_rx_data;
   */
 void MiniPC_Transmit_Info(void)
 {
+    uint32_t now_ms = (uint32_t)DWT_GetTimeline_ms();
+
+    if ((now_ms - last_minipc_tx_ms) < MINIPC_TX_INTERVAL_MS)
+    {
+        return;
+    }
+
     // 1. 强制写入帧头
     gimbal_tx_data.head[0] = 'S';
     gimbal_tx_data.head[1] = 'P';
@@ -40,7 +51,10 @@ void MiniPC_Transmit_Info(void)
     Append_CRC16_Check_Sum((uint8_t *)&gimbal_tx_data, sizeof(gimbal_tx_data));
 
     // 3. 通过 USB CDC 高速接口发送
-    CDC_Transmit_HS((uint8_t *)&gimbal_tx_data, sizeof(gimbal_tx_data));
+    if (CDC_Transmit_HS((uint8_t *)&gimbal_tx_data, sizeof(gimbal_tx_data)) == USBD_OK)
+    {
+        last_minipc_tx_ms = now_ms;
+    }
 }
 
 

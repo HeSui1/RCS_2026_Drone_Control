@@ -40,11 +40,16 @@ typedef struct
     } while (0)
 
 /**
- * @brief 初始化DWT,传入参数为CPU频率,单位MHz
+ * @brief 初始化DWT,传入参数为CPU核心频率,单位Hz
  *
- * @param CPU_Freq_mHz c板为168MHz,A板为180MHz
+ * @param cpu_freq_hz 当前系统核心频率
  */
-void DWT_Init(uint32_t CPU_Freq_mHz);
+void DWT_Init(uint32_t cpu_freq_hz);
+
+/**
+ * @brief 基于当前 SystemCoreClock 初始化DWT
+ */
+void DWT_InitFromSystemClock(void);
 
 /**
  * @brief 获取两次调用之间的时间间隔,单位为秒/s

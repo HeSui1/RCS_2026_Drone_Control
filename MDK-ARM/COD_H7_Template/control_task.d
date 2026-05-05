@@ -64,5 +64,6 @@ cod_h7_template/control_task.o: \
   ..\USER\Components\Device\Inc\motor_def.h \
   ..\USER\Application\Task\Inc\INS_Task.h \
   ..\USER\Application\Task\Inc\robot_def.h \
+  ..\USER\Application\Task\Inc\Config.h \
   ..\USER\Components\Device\Inc\MiniPC.h \
   ..\USER\Components\Device\Inc\ws2812b.h

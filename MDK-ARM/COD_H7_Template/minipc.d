@@ -43,4 +43,4 @@ cod_h7_template/minipc.o: ..\USER\Components\Device\Src\MiniPC.c \
   ..\Drivers\STM32H7xx_HAL_Driver\Inc\stm32h7xx_hal_pcd_ex.h \
   ..\Middlewares\ST\STM32_USB_Device_Library\Core\Inc\usbd_core.h \
   ..\Middlewares\ST\STM32_USB_Device_Library\Core\Inc\usbd_ctlreq.h \
-  ..\USER\Components\Algorithm\Inc\CRC.h
+  ..\USER\BSP\Inc\bsp_dwt.h ..\USER\Components\Algorithm\Inc\CRC.h

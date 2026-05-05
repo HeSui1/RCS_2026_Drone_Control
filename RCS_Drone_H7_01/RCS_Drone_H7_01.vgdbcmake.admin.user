@@ -55,30 +55,97 @@
           <Enabled>false</Enabled>
         </e>
         <h>false</h>
-        <g>true</g>
+        <g>false</g>
         <a>false</a>
       </e32>
       <e32>
         <c>yaw_deg_vision</c>
-        <b>com.sysprogs.types.builtin.Float32</b>
         <f>true</f>
         <e>
           <ComparisonMode>Equals</ComparisonMode>
           <Enabled>false</Enabled>
         </e>
-        <h>true</h>
+        <h>false</h>
         <g>false</g>
         <a>false</a>
       </e32>
       <e32>
         <c>pitch_deg_vision</c>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>false</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>loader</c>
+        <b>com.sysprogs.types.builtin.HexInt32</b>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>false</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>loader_target_angle</c>
         <b>com.sysprogs.types.builtin.Float32</b>
         <f>true</f>
         <e>
           <ComparisonMode>Equals</ComparisonMode>
           <Enabled>false</Enabled>
         </e>
-        <h>true</h>
+        <h>false</h>
+        <g>false</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>target_speed</c>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>false</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>dji_motor_instance</c>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>true</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>loader</c>
+        <b>com.sysprogs.types.builtin.HexInt32</b>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>false</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>vision_rx_data</c>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
         <g>false</g>
         <a>false</a>
       </e32>
@@ -92,7 +159,7 @@
         <a>com.sysprogs.SpecificVariables</a>
         <b>
           <e32>
-            <c>gimba_IMU_data-&gt;Pitch</c>
+            <c>gimba_IMU_data-&gt;PitchRad</c>
             <b>com.sysprogs.types.builtin.Float32</b>
             <f>true</f>
             <e>
@@ -104,7 +171,55 @@
             <a>false</a>
           </e32>
           <e32>
-            <c>gimba_IMU_data-&gt;Yaw</c>
+            <c>gimba_IMU_data-&gt;YawRad</c>
+            <b>com.sysprogs.types.builtin.Float32</b>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>true</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>vision_rx_data.yaw</c>
+            <b>com.sysprogs.types.builtin.Float32</b>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>true</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>vision_rx_data.pitch</c>
+            <b>com.sysprogs.types.builtin.Float32</b>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>true</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>vision_rx_data.yaw</c>
+            <b>com.sysprogs.types.builtin.Float32</b>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>true</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>vision_rx_data.pitch</c>
             <b>com.sysprogs.types.builtin.Float32</b>
             <f>true</f>
             <e>

@@ -25,6 +25,7 @@
 #include "bsp_dwt.h"
 #include "INS_Task.h"
 #include "robot_def.h"
+#include "Config.h"
 #include "MiniPC.h"
 
 #include "ws2812b.h"
@@ -32,6 +33,14 @@
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
+#define GIMBAL_PITCH_MAX_RAD (11.0f * DegreesToRadians)
+#define GIMBAL_PITCH_MIN_RAD (-18.0f * DegreesToRadians)
+#define VT03_RC_GIMBAL_STEP_RAD (0.0002f * DegreesToRadians)
+#define VT03_MOUSE_GIMBAL_STEP_RAD (0.005f * DegreesToRadians)
+#define VISION_AIM_NEAR_ZERO_RAD (1.0f * DegreesToRadians)
+#define VISION_AIM_ZERO_SNAP_DELTA_RAD (6.0f * DegreesToRadians)
+#define VISION_AIM_REACQUIRE_DELTA_RAD (4.0f * DegreesToRadians)
+#define VISION_AIM_REACQUIRE_FRAMES 3U
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
@@ -64,6 +73,8 @@ Robot_Status_e robot_state; // 机器人整体工作状态
 
 static bool gimbal_enabled = false; // 云台使能软开关，初始为 false (失能)
 static uint8_t last_fn_1_state = 0; // 用于检测 fn_1 是否产生按下动作 (边沿检测)
+static uint8_t vt03_lost_pending = 0;
+static uint32_t vt03_lost_start_ms = 0;
 
 void RobotCMDInit()
 {
@@ -134,11 +145,91 @@ static void CalcOffsetAngle()
 // 记录上一次的云台模式，用于判断模式切换的瞬间
 static uint8_t last_gimbal_mode = GIMBAL_ZERO_FORCE;
 
+typedef struct
+{
+    float hold_yaw_rad;
+    float hold_pitch_rad;
+    float candidate_yaw_rad;
+    float candidate_pitch_rad;
+    uint8_t candidate_frames;
+    bool have_hold_target;
+    bool have_candidate;
+    bool waiting_reacquire;
+} VisionAimTracker_s;
+
+static VisionAimTracker_s vision_aim_tracker = {0};
+
+static void VisionAimTracker_EnterHoldCurrent(void)
+{
+    vision_aim_tracker.hold_yaw_rad = gimbal_fetch_data.gimbal_imu_data.YawTotalAngleRad;
+    vision_aim_tracker.hold_pitch_rad = gimbal_fetch_data.gimbal_imu_data.PitchRad;
+    vision_aim_tracker.have_hold_target = true;
+    vision_aim_tracker.have_candidate = false;
+    vision_aim_tracker.candidate_frames = 0;
+    vision_aim_tracker.waiting_reacquire = true;
+}
+
+static void VisionAimTracker_Reset(void)
+{
+    memset(&vision_aim_tracker, 0, sizeof(vision_aim_tracker));
+}
+
+static void VisionAimTracker_Update(void)
+{
+    float raw_yaw_rad = vision_rx_data.yaw;
+    float raw_pitch_rad = vision_rx_data.pitch;
+    bool near_zero = (fabsf(raw_yaw_rad) < VISION_AIM_NEAR_ZERO_RAD) &&
+                     (fabsf(raw_pitch_rad) < VISION_AIM_NEAR_ZERO_RAD);
+    bool zero_snap = vision_aim_tracker.have_hold_target &&
+                     near_zero &&
+                     ((fabsf(raw_yaw_rad - vision_aim_tracker.hold_yaw_rad) > VISION_AIM_ZERO_SNAP_DELTA_RAD) ||
+                      (fabsf(raw_pitch_rad - vision_aim_tracker.hold_pitch_rad) > VISION_AIM_ZERO_SNAP_DELTA_RAD));
+    bool raw_valid = (vision_rx_data.mode != 0U) && !zero_snap;
+
+    if (!raw_valid)
+    {
+        if (vision_aim_tracker.have_hold_target)
+        {
+            vision_aim_tracker.waiting_reacquire = true;
+        }
+        vision_aim_tracker.have_candidate = false;
+        vision_aim_tracker.candidate_frames = 0;
+        return;
+    }
+
+    if (vision_aim_tracker.waiting_reacquire)
+    {
+        bool candidate_continuous = !vision_aim_tracker.have_candidate ||
+                                    ((fabsf(raw_yaw_rad - vision_aim_tracker.candidate_yaw_rad) <= VISION_AIM_REACQUIRE_DELTA_RAD) &&
+                                     (fabsf(raw_pitch_rad - vision_aim_tracker.candidate_pitch_rad) <= VISION_AIM_REACQUIRE_DELTA_RAD));
+
+        vision_aim_tracker.candidate_frames = candidate_continuous ? (vision_aim_tracker.candidate_frames + 1U) : 1U;
+        vision_aim_tracker.candidate_yaw_rad = raw_yaw_rad;
+        vision_aim_tracker.candidate_pitch_rad = raw_pitch_rad;
+        vision_aim_tracker.have_candidate = true;
+
+        if (vision_aim_tracker.candidate_frames >= VISION_AIM_REACQUIRE_FRAMES)
+        {
+            vision_aim_tracker.hold_yaw_rad = raw_yaw_rad;
+            vision_aim_tracker.hold_pitch_rad = raw_pitch_rad;
+            vision_aim_tracker.have_hold_target = true;
+            vision_aim_tracker.waiting_reacquire = false;
+        }
+        return;
+    }
+
+    vision_aim_tracker.hold_yaw_rad = raw_yaw_rad;
+    vision_aim_tracker.hold_pitch_rad = raw_pitch_rad;
+    vision_aim_tracker.have_hold_target = true;
+}
+
 /**
  * @brief VT03 专属手动控制逻辑 (纯遥控器操作)
  */
 static void RemoteControlSet()
 {
+    static uint8_t last_pause_state = 0;
+    uint8_t auto_aim_enabled = vt03_info.parsed.rc.pause;
     // ========================================================
     // 1. 软开关逻辑 (fn_1 按键边沿检测)
     // ========================================================
@@ -156,23 +247,42 @@ static void RemoteControlSet()
     {
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
 				shoot_cmd_send.shoot_mode = SHOOT_ON;
-        // 摇杆增量叠加 (系数 0.0002f 视底盘电机的实际灵敏度可调)
-        // ch_3 控制 Yaw：负数向左，正数向右。(注：如果发现向左推摇杆云台却向右转，把这里的 += 改成 -= 即可)
-        gimbal_cmd_send.yaw -= 0.0002f * (float)vt03_info.parsed.rc.ch_3; 
-        
-        // ch_1 控制 Pitch：正数向上，负数向下。
-        gimbal_cmd_send.pitch += 0.0002f * (float)vt03_info.parsed.rc.ch_1;
+        // pause=1 时进入自瞄；pause=0 时退出自瞄并锁定到当前角度，避免切回手动时突跳。
+        if (!auto_aim_enabled && last_pause_state)
+        {
+            gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngleRad;
+            gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.PitchRad;
+            VisionAimTracker_Reset();
+        }
+
+        if (auto_aim_enabled)
+        {
+            if (!last_pause_state)
+            {
+                VisionAimTracker_EnterHoldCurrent();
+            }
+            VisionAimTracker_Update();
+            gimbal_cmd_send.yaw = vision_aim_tracker.hold_yaw_rad;
+            gimbal_cmd_send.pitch = vision_aim_tracker.hold_pitch_rad;
+        }
+        else
+        {
+            // 摇杆增量叠加 (系数 0.0002f 视底盘电机的实际灵敏度可调)
+            // ch_3 控制 Yaw：负数向左，正数向右。
+            gimbal_cmd_send.yaw -= VT03_RC_GIMBAL_STEP_RAD * (float)vt03_info.parsed.rc.ch_3;
+
+            // ch_1 控制 Pitch：正数向上，负数向下。
+            gimbal_cmd_send.pitch += VT03_RC_GIMBAL_STEP_RAD * (float)vt03_info.parsed.rc.ch_1;
+        }
 
         // Pitch 轴软件限位 (必须保留，防止扯断线)
-        float pitch_max_limit = 11.f;
-        float pitch_min_limit = -18.f;
-        if (gimbal_cmd_send.pitch > pitch_max_limit) 
+        if (gimbal_cmd_send.pitch > GIMBAL_PITCH_MAX_RAD) 
         {
-            gimbal_cmd_send.pitch = pitch_max_limit;
+            gimbal_cmd_send.pitch = GIMBAL_PITCH_MAX_RAD;
         }
-        else if (gimbal_cmd_send.pitch < pitch_min_limit) 
+        else if (gimbal_cmd_send.pitch < GIMBAL_PITCH_MIN_RAD) 
         {
-            gimbal_cmd_send.pitch = pitch_min_limit;
+            gimbal_cmd_send.pitch = GIMBAL_PITCH_MIN_RAD;
         }
     }
     else
@@ -181,6 +291,7 @@ static void RemoteControlSet()
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
 				shoot_cmd_send.shoot_mode = SHOOT_OFF;
     }
+    last_pause_state = auto_aim_enabled;
 
     // ========================================================
     // 3. 摩擦轮控制 (mode_sw)
@@ -197,10 +308,36 @@ static void RemoteControlSet()
     // ========================================================
     // 4. 拨弹与退弹控制 (trigger & wheel)
     // ========================================================
-    if (vt03_info.parsed.rc.trigger == 1) // 扳机按住：连发
+		
+		// 静态变量：记录 fn_2 的上一次状态以及当前的射击模式
+    static uint8_t last_fn_2_state = 0;
+    static uint8_t rc_fire_mode = 0; // 0: 单发, 1: 三连发, 2: 连发
+
+    // 边沿检测：只有在 fn_2 刚按下的瞬间切换模式
+    if (vt03_info.parsed.rc.fn_2 == 1 && last_fn_2_state == 0)
     {
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        shoot_cmd_send.shoot_rate = 25; // 设定一个默认满速射频
+        rc_fire_mode = (rc_fire_mode + 1) % 3; // 在 0, 1, 2 之间循环
+    }
+    last_fn_2_state = vt03_info.parsed.rc.fn_2; // 更新状态
+		
+// 扳机按下时，根据当前选择的模式下发指令
+    if (vt03_info.parsed.rc.trigger == 1) 
+    {
+        if (rc_fire_mode == 0) 
+        {
+            shoot_cmd_send.load_mode = LOAD_1_BULLET;
+            shoot_cmd_send.shoot_rate = 0; // 单发由底层控制步数，不需要设速度
+        }
+        else if (rc_fire_mode == 1) 
+        {
+            shoot_cmd_send.load_mode = LOAD_3_BULLET;
+            shoot_cmd_send.shoot_rate = 0;
+        }
+        else if (rc_fire_mode == 2) 
+        {
+            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+            shoot_cmd_send.shoot_rate = 25; // 连发时设定满速射频
+        }
     }
     else if (vt03_info.parsed.rc.wheel < -50) // 拨轮向下推过死区：退弹
     {
@@ -216,16 +353,12 @@ static void RemoteControlSet()
     }
 }
 
--float yaw_deg_vision = 0;
-float pitch_deg_vision = 0;
-
 /**
  * @brief VT03 专属键鼠控制逻辑 (图传链路)
  */
 static void MouseKeySet()
 {
-		yaw_deg_vision = vision_rx_data.yaw * 57.295779513f;
-	  pitch_deg_vision = -vision_rx_data.pitch * 57.295779513f;
+    static uint8_t last_press_r_state = 0;
     // ========================================================
     // 1. 软开关逻辑 (复用 fn_1 使能云台)
     // ========================================================
@@ -245,6 +378,11 @@ static void MouseKeySet()
         shoot_cmd_send.load_mode = LOAD_STOP;
 			
 			// 【必须加这一句】：即使不处理逻辑，也要把状态同步，防止解锁瞬间乱飞！
+        if (last_press_r_state)
+        {
+            VisionAimTracker_Reset();
+            last_press_r_state = 0;
+        }
         last_key = cur_key;
         return; 
     }
@@ -252,33 +390,37 @@ static void MouseKeySet()
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
 		shoot_cmd_send.shoot_mode = SHOOT_ON;
 		
-		
-
 		if (vt03_info.parsed.mouse.press_r) 
     {		
-			
-			gimbal_cmd_send.yaw   = yaw_deg_vision;
-      gimbal_cmd_send.pitch = vision_rx_data.pitch * 57.295779513f;
-			float pitch_max_limit = 11.f;
-    float pitch_min_limit = -18.f;
-    if (gimbal_cmd_send.pitch > pitch_max_limit) gimbal_cmd_send.pitch = pitch_max_limit;
-    else if (gimbal_cmd_send.pitch < pitch_min_limit) gimbal_cmd_send.pitch = pitch_min_limit;
+			if (!last_press_r_state)
+        {
+            VisionAimTracker_EnterHoldCurrent();
+        }
+        VisionAimTracker_Update();
+			gimbal_cmd_send.yaw   = vision_aim_tracker.hold_yaw_rad;
+      gimbal_cmd_send.pitch = vision_aim_tracker.hold_pitch_rad;
+    if (gimbal_cmd_send.pitch > GIMBAL_PITCH_MAX_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MAX_RAD;
+    else if (gimbal_cmd_send.pitch < GIMBAL_PITCH_MIN_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MIN_RAD;
+        last_press_r_state = 1;
 
 			
 		}
 		else{
+    if (last_press_r_state)
+    {
+        VisionAimTracker_Reset();
+    }
+    last_press_r_state = 0;
     // ========================================================
     // 2. 鼠标控制云台 (鼠标位移增量直接叠加到目标角度)
     // ========================================================
     // 这里的 0.005f 是鼠标灵敏度，你需要根据上车后的实际手感去放大或缩小
-    gimbal_cmd_send.yaw -= 0.005f * (float)vt03_info.parsed.mouse.x; 
-    gimbal_cmd_send.pitch += 0.005f * (float)vt03_info.parsed.mouse.y;
+    gimbal_cmd_send.yaw -= VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.x; 
+    gimbal_cmd_send.pitch += VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.y;
 
     // Pitch 轴软件限位
-    float pitch_max_limit = 11.f;
-    float pitch_min_limit = -18.f;
-    if (gimbal_cmd_send.pitch > pitch_max_limit) gimbal_cmd_send.pitch = pitch_max_limit;
-    else if (gimbal_cmd_send.pitch < pitch_min_limit) gimbal_cmd_send.pitch = pitch_min_limit;
+    if (gimbal_cmd_send.pitch > GIMBAL_PITCH_MAX_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MAX_RAD;
+    else if (gimbal_cmd_send.pitch < GIMBAL_PITCH_MIN_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MIN_RAD;
 
 
     // ========================================================
@@ -402,22 +544,38 @@ static void MouseKeySet()
  */
 static void EmergencyHandler()
 {
+    uint32_t now_ms = (uint32_t)DWT_GetTimeline_ms();
+
     // ========================================================
     // 1. 最高优先级：致命错误检测 (VT03 掉线保护)
     // ========================================================
     if (vt03_info.is_lost == true) 
     {
-        robot_state = ROBOT_STOP;   // 强制进入死锁状态
-        gimbal_enabled = false;     // 出于安全考虑，掉线后必须强制重置软开关为失能！
+        if (vt03_lost_pending == 0U)
+        {
+            vt03_lost_pending = 1U;
+            vt03_lost_start_ms = now_ms;
+        }
+        else if ((now_ms - vt03_lost_start_ms) >= 1000U)
+        {
+            robot_state = ROBOT_STOP;   // 强制进入死锁状态
+            gimbal_enabled = false;     // 出于安全考虑，掉线后必须强制重置软开关为失能！
+        }
     }
     // ========================================================
     // 2. 解锁机制：重新连上后恢复到就绪状态
     // ========================================================
-    else if (robot_state == ROBOT_STOP && vt03_info.is_lost == false)
+    else
     {
-        robot_state = ROBOT_READY;  
-        shoot_cmd_send.shoot_mode = SHOOT_ON;
-        // 注意：恢复 READY 不代表云台马上有劲，必须等操作手再次按下 fn_1 才能使能
+        vt03_lost_pending = 0U;
+        vt03_lost_start_ms = 0U;
+
+        if (robot_state == ROBOT_STOP)
+        {
+            robot_state = ROBOT_READY;  
+            shoot_cmd_send.shoot_mode = SHOOT_ON;
+            // 注意：恢复 READY 不代表云台马上有劲，必须等操作手再次按下 fn_1 才能使能
+        }
     }
 
     // ========================================================

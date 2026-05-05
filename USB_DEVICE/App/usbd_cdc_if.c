@@ -285,6 +285,14 @@ uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len)
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 12 */
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
+  if ((Buf == NULL) || (Len == 0U))
+  {
+    return USBD_FAIL;
+  }
+  if ((hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED) || (hcdc == NULL))
+  {
+    return USBD_BUSY;
+  }
   if (hcdc->TxState != 0){
     return USBD_BUSY;
   }

@@ -30,6 +30,10 @@ typedef struct
 	float Pitch;
 	float Yaw;
 	float YawTotalAngle;
+	float RollRad;
+	float PitchRad;
+	float YawRad;
+	float YawTotalAngleRad;
 } attitude_t; // 最终解算得到的角度,以及yaw转动的总角度(方便多圈控制)
 
 

@@ -41,7 +41,7 @@ static void DWT_CNT_Update(void)
     }
 }
 
-void DWT_Init(uint32_t CPU_Freq_mHz)
+void DWT_Init(uint32_t cpu_freq_hz)
 {
     /* 使能DWT外设 */
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -52,12 +52,23 @@ void DWT_Init(uint32_t CPU_Freq_mHz)
     /* 使能Cortex-M DWT CYCCNT寄存器 */
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
-    CPU_FREQ_Hz = CPU_Freq_mHz * 1000000;
+    if (cpu_freq_hz == 0U)
+    {
+        cpu_freq_hz = SystemCoreClock;
+    }
+
+    CPU_FREQ_Hz = cpu_freq_hz;
     CPU_FREQ_Hz_ms = CPU_FREQ_Hz / 1000;
     CPU_FREQ_Hz_us = CPU_FREQ_Hz / 1000000;
     CYCCNT_RountCount = 0;
 
     DWT_CNT_Update();
+}
+
+void DWT_InitFromSystemClock(void)
+{
+    SystemCoreClockUpdate();
+    DWT_Init(SystemCoreClock);
 }
 
 float DWT_GetDeltaT(uint32_t *cnt_last)
