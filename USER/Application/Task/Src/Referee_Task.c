@@ -1,8 +1,10 @@
 #include "Referee_Task.h"
 #include "Referee_System.h"
 #include "referee_UI.h"
+#include "judgement_ui_compat.h"
 #include "cmsis_os.h"
-
+#include "main.h"
+#include "VT03.h"
 uint8_t UI_Seq;                                      // 包序号，供整个referee文件使用
 
 /* === 引入你在 Referee_System_Info.c 中定义的全局变量 === */
@@ -31,6 +33,14 @@ static void DeterminRobotID(void);
 static void MyUIRefresh(Referee_System_Info_TypeDef *ref_info, Referee_Interactive_info_t *_Interactive_data);
 static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data);
 static void RobotModeTest(Referee_Interactive_info_t *_Interactive_data);
+#ifndef REFEREE_UI_TX_ENABLE_DEFAULT
+#define REFEREE_UI_TX_ENABLE_DEFAULT 1U
+#endif
+uint8_t g_referee_ui_tx_enabled = REFEREE_UI_TX_ENABLE_DEFAULT;
+static uint8_t g_center_circle_added = 0U; 
+static uint8_t g_last_key_g = 0U;
+static uint8_t g_ui_force_refresh = 0U;
+Referee_UI_Debug_t g_referee_ui_debug = {0};
 
 /**
  * @brief 初始化裁判系统交互任务
@@ -43,6 +53,10 @@ void UITaskInit(Referee_Interactive_info_t *UI_data)
     Interactive_data = UI_data;
     // 标记初始化完成
     referee_recv_info->init_flag = 1;
+
+    g_referee_ui_debug.ui_tx_enabled = g_referee_ui_tx_enabled;
+    g_referee_ui_debug.center_circle_added = g_center_circle_added;
+    g_referee_ui_debug.ui_seq = UI_Seq;
 }
 
 /**
@@ -50,13 +64,66 @@ void UITaskInit(Referee_Interactive_info_t *UI_data)
  */
 static void DeterminRobotID(void)
 {
-		referee_recv_info->robot_status.robot_id = 6;
+    uint16_t robot_id;
+
+    if (referee_recv_info->robot_status.robot_id == 0U)
+    {
+        return;
+    }
+
     // id 小于 7 是红色, 大于 7 是蓝色, 0 为红色，1 为蓝色
     referee_recv_info->referee_id.Robot_Color = referee_recv_info->robot_status.robot_id > 7 ? Robot_Blue : Robot_Red;
     referee_recv_info->referee_id.Robot_ID = referee_recv_info->robot_status.robot_id;
-    // 客户端 ID = 0x0100 + 本机 ID
-    referee_recv_info->referee_id.Cilent_ID = 0x0100 + referee_recv_info->referee_id.Robot_ID;
+    robot_id = referee_recv_info->referee_id.Robot_ID;
+
+    switch (robot_id)
+    {
+    case 1U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_HERO_ID;
+        break;
+    case 2U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_ENGINEER_ID;
+        break;
+    case 3U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_3_INFANTEY_ID;
+        break;
+    case 4U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_4_INFANTEY_ID;
+        break;
+    case 5U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_5_INFANTEY_ID;
+        break;
+    case 6U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_AERIAL_INFANTEY_ID;
+        break;
+    case 101U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_HERO_ID;
+        break;
+    case 102U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_ENGINEER_ID;
+        break;
+    case 103U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_3_INFANTEY_ID;
+        break;
+    case 104U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_4_INFANTEY_ID;
+        break;
+    case 105U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_5_INFANTEY_ID;
+        break;
+    case 106U:
+        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_AERIAL_INFANTEY_ID;
+        break;
+    default:
+        referee_recv_info->referee_id.Cilent_ID = 0U;
+        break;
+    }
+
     referee_recv_info->referee_id.Receiver_Robot_ID = 0;
+    g_referee_ui_debug.robot_color = referee_recv_info->referee_id.Robot_Color;
+    g_referee_ui_debug.robot_id = referee_recv_info->referee_id.Robot_ID;
+    g_referee_ui_debug.client_id = referee_recv_info->referee_id.Cilent_ID;
+    g_referee_ui_debug.receiver_robot_id = referee_recv_info->referee_id.Receiver_Robot_ID;
 }
 
 /**
@@ -64,13 +131,16 @@ static void DeterminRobotID(void)
  */
 void MyUIInit(void)
 {
+    if (g_referee_ui_tx_enabled == 0U)
+    {
+        return;
+    }
+
     if (!referee_recv_info->init_flag)
     {
         vTaskDelete(NULL); 
     }
     
-    // 测试用强制赋值
-    referee_recv_info->robot_status.robot_id = 6;
     while (referee_recv_info->robot_status.robot_id == 0)
     {
         osDelay(100);
@@ -81,15 +151,19 @@ void MyUIInit(void)
     UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
     osDelay(200); 
     
-    // 2. 准备图形（1 个圆）
-    UICircleDraw(&UI_aim_circles[0], "c1", UI_Graph_ADD, 1, UI_Color_Main, 3, 960, 540, 50);
-    
-    // 3. 发送（就这么简单直接！）
-    UIGraphRefresh(&referee_recv_info->referee_id, &UI_aim_circles[0]);
+    JudgementUICompat_Init();
+    JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
+    g_center_circle_added = 1U;
+    g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
+    g_referee_ui_debug.ui_send_count++;
+    g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
     
     // 防丢包，重发一次
     osDelay(150);
-    UIGraphRefresh(&referee_recv_info->referee_id, &UI_aim_circles[0]);
+    JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
+    g_referee_ui_debug.last_graph_op = UI_Graph_Change;
+    g_referee_ui_debug.ui_send_count++;
+    g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
 }
 
 /**
@@ -280,30 +354,57 @@ void Referee_Task(void const * argument)
     // Bind task-local accessors before dereferencing referee/UI state.
     UITaskInit(&Robot_UI_State);
 
-	// 如果你是离线测试（没连主裁判系统），必须保留这句强行声明身份
-    referee_recv_info->robot_status.robot_id = 6;
     DeterminRobotID(); 
 
-    // 先发一次清除指令，扫清战场
-    UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
-    osDelay(500);
-	
-
-//    // 执行一次静态 UI 绘制和清除
-			MyUIInit();
+    if (g_referee_ui_tx_enabled != 0U)
+    {
+        UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
+        osDelay(500);
+        MyUIInit();
+    }
 
 //    /* Infinite loop */
     for(;;)
     {
 //				UITask(); // 包含动态刷新逻辑
-				UICircleDraw(&UI_aim_circles[0], "c1", UI_Graph_ADD, 1, UI_Color_Green, 5, 960, 540, 50);
-        
-        // 疯狂发送
-        UIGraphRefresh(&referee_recv_info->referee_id, &UI_aim_circles[0]);
+        DeterminRobotID();
+        if (g_referee_ui_tx_enabled != 0U)
+        {
+            uint8_t key_g = ((vt03_info.is_lost == false) && (vt03_info.parsed.key.g != 0U)) ? 1U : 0U;
+            if ((key_g != 0U) && (g_last_key_g == 0U))
+            {
+                g_ui_force_refresh = 1U;
+            }
+            g_last_key_g = key_g;
+
+            if (g_ui_force_refresh != 0U)
+            {
+                JudgementUICompat_DeleteAll(&referee_recv_info->referee_id);
+                g_center_circle_added = 0U;
+                osDelay(120);
+                g_ui_force_refresh = 0U;
+            }
+
+            uint8_t force_add = (g_center_circle_added == 0U) ? 1U : 0U;
+            JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, force_add);
+            g_center_circle_added = 1U;
+            g_referee_ui_debug.last_graph_op = (force_add != 0U) ? UI_Graph_ADD : UI_Graph_Change;
+            g_referee_ui_debug.ui_send_count++;
+            g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
+            g_referee_ui_debug.circle_x = 960U;
+            g_referee_ui_debug.circle_y = 450U;
+            g_referee_ui_debug.circle_radius = 22U;
+            g_referee_ui_debug.circle_color = UI_Color_Main;
+            g_referee_ui_debug.circle_layer = 2U;
+        }
+
+        g_referee_ui_debug.ui_tx_enabled = g_referee_ui_tx_enabled;
+        g_referee_ui_debug.center_circle_added = g_center_circle_added;
+        g_referee_ui_debug.ui_seq = UI_Seq;
         
         // 每隔 1 秒发一次
         osDelay(1000);			
-        osDelay(1); // 防止死循环，且在底层的 RefereeSend 中还有 115ms 延时
+        osDelay(1);
     }
 //    /* USER CODE END Referee_Task */
 }

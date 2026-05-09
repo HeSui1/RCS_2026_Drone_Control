@@ -19,6 +19,7 @@
 #include "VT03.h"
 #include "cmsis_os.h"
 #include "controller.h"
+#include "Referee_Task.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -36,17 +37,94 @@ static uint8_t PID_AutoTune_MultiRx_Buf[2][PID_AUTOTUNE_RX_DMA_BUF_LEN];
  */
 void RefereeSend(uint8_t *send, uint16_t tx_len)
 {
-	/* 1. ʹ�� HAL ��� DMA ���ͺ������ԭ���ߵ�������� BSP */
-	// ע�⣺������������ӵ�Դ����ģ��/����ϵͳ�Ĵ����� huart1
-	
-HAL_StatusTypeDef status = HAL_UART_Transmit(&huart1, send, tx_len, 1000);
-    
-    if (status != HAL_OK) {
-        __NOP(); // �ϵ�
-    }
-	
-	/* 2. ����ԭ���ߵ���ʱ�߼�����ֹ�������쵼�´������޻򱻷����������� */
-	osDelay(115);
+	uint16_t cmd_id = 0U;
+	uint16_t sub_cmd_id = 0U;
+	uint32_t now_ms;
+	uint32_t min_interval_ms = 0U;
+	static uint32_t last_tx_0301_ms = 0U;
+	static uint32_t last_tx_0310_ms = 0U;
+	static uint32_t last_tx_0311_ms = 0U;
+	static uint32_t last_tx_other_ms = 0U;
+
+	if ((send == NULL) || (tx_len < 7U))
+	{
+		return;
+	}
+
+	cmd_id = (uint16_t)((send[6] << 8) | send[5]);
+	if (tx_len >= 9U)
+	{
+		sub_cmd_id = (uint16_t)((send[8] << 8) | send[7]);
+	}
+
+	/* Protocol-aware throttle to avoid global blocking delay. */
+	if (cmd_id == 0x0301U)
+	{
+		(void)sub_cmd_id;
+		min_interval_ms = 33U; /* 30Hz upper bound */
+	}
+	else if (cmd_id == 0x0310U)
+	{
+		min_interval_ms = 20U; /* 50Hz upper bound */
+	}
+	else if (cmd_id == 0x0311U)
+	{
+		min_interval_ms = 14U; /* about 71Hz, conservative for 75Hz */
+	}
+	else
+	{
+		min_interval_ms = 2U;
+	}
+
+	now_ms = HAL_GetTick();
+	if (cmd_id == 0x0301U)
+	{
+		if ((now_ms - last_tx_0301_ms) < min_interval_ms)
+		{
+			return;
+		}
+		last_tx_0301_ms = now_ms;
+	}
+	else if (cmd_id == 0x0310U)
+	{
+		if ((now_ms - last_tx_0310_ms) < min_interval_ms)
+		{
+			return;
+		}
+		last_tx_0310_ms = now_ms;
+	}
+	else if (cmd_id == 0x0311U)
+	{
+		if ((now_ms - last_tx_0311_ms) < min_interval_ms)
+		{
+			return;
+		}
+		last_tx_0311_ms = now_ms;
+	}
+	else
+	{
+		if ((now_ms - last_tx_other_ms) < min_interval_ms)
+		{
+			return;
+		}
+		last_tx_other_ms = now_ms;
+	}
+
+	/* Cache latest outgoing frame bytes for debugger watch window. */
+	g_referee_ui_debug.last_tx_cmd_id = cmd_id;
+	g_referee_ui_debug.last_tx_sub_cmd_id = sub_cmd_id;
+	g_referee_ui_debug.last_tx_len = tx_len;
+	memset(g_referee_ui_debug.last_tx_raw, 0, sizeof(g_referee_ui_debug.last_tx_raw));
+	{
+		uint16_t copy_len = (tx_len < (uint16_t)sizeof(g_referee_ui_debug.last_tx_raw)) ? tx_len : (uint16_t)sizeof(g_referee_ui_debug.last_tx_raw);
+		memcpy(g_referee_ui_debug.last_tx_raw, send, copy_len);
+	}
+
+	HAL_StatusTypeDef status = HAL_UART_Transmit(&huart1, send, tx_len, 1000);
+
+	if (status != HAL_OK) {
+		__NOP();
+	}
 }
 
 
@@ -429,7 +507,7 @@ static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *huart, uint32_t *Ds
 
  huart->ReceptionType = HAL_UART_RECEPTION_TOIDLE;
 
- huart->RxXferSize    = DataLength * 2;
+ huart->RxXferSize    = DataLength;
 
  SET_BIT(huart->Instance->CR3,USART_CR3_DMAR);
 
@@ -472,16 +550,17 @@ static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *huart, uint32_t *Ds
 static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 
     /* Current memory buffer used is Memory 0 */
-  if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET){
-		
+			if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
+			{
 					/* Disable DMA */
 					__HAL_DMA_DISABLE(huart->hdmarx);
-          
-				  /* Switch Memory 0 to Memory 1*/
+                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+					
+					/* Switch Memory 0 to Memory 1*/
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
 					
 				  /* Reset the receive count */
-					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM*2);
+					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM);
 
 				  /* Juge whether size is equal to the length of the received data */
 					if(Size == SBUS_RX_BUF_NUM)
@@ -492,18 +571,20 @@ static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 						SBUS_TO_RC(SBUS_MultiRx_Buf[0],&remote_ctrl);
 					
 					}
+                    __HAL_DMA_ENABLE(huart->hdmarx);
 					
 			}
 			/* Current memory buffer used is Memory 1 */
 			else{
 					/* Disable DMA */
 					__HAL_DMA_DISABLE(huart->hdmarx);
+                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
 				 
 				  /* Switch Memory 1 to Memory 0*/
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
 				
 					/* Reset the receive count */
-					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM*2);
+					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM);
 
 					if(Size == SBUS_RX_BUF_NUM)
 					{
@@ -511,108 +592,48 @@ static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 						/* Memory 1 to data update to remote_ctrl*/
 						SBUS_TO_RC(SBUS_MultiRx_Buf[1],&remote_ctrl);
 					}
+                    __HAL_DMA_ENABLE(huart->hdmarx);
 					
 			}
 			
 }
 
-/**
-  * @brief  USER USART1 Reception Event Callback.(Referee_System)
-  * @param  huart UART handle
-  * @param  Size  Number of data available in application reception buffer (indicates a position in
-  *               reception buffer until which, data are available)
-  * @retval None
-  */
 
-/**
- * @brief  USER USART1 Reception Event Callback.(VT03 Remote Control)
- */
-//static void USER_USART1_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
-//{
-//    /* Current memory buffer used is Memory 0 */
-//    if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
-//    {
-//        /* Disable DMA */
-//        __HAL_DMA_DISABLE(huart->hdmarx);
-//        
-//        /* Switch Memory 0 to Memory 1*/
-//        ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
-//        
-//        /* Reset the receive count (VT03_RX_BUF_NUM = 21) */
-//        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM * 2);
-
-//        /* �ϸ��ж����ݳ����Ƿ�Ϊ 21 �ֽ� */
-//        if(Size == VT03_RX_BUF_NUM)
-//        {
-//            // ���� D-Cache ��֤��ȡ������ DMA �հ��˽� RAM ����������
-//            SCB_InvalidateDCache_by_Addr((uint32_t *)VT03_MultiRx_Buf[0], 32); 
-//            // ����ղ�д�õĽ�������
-//            VT03_Parse(VT03_MultiRx_Buf[0]);
-//        }
-//    }
-//    /* Current memory buffer used is Memory 1 */
-//    else
-//    {
-//        /* Disable DMA */
-//        __HAL_DMA_DISABLE(huart->hdmarx);
-//        
-//        /* Switch Memory 1 to Memory 0*/
-//        ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
-//        
-//        /* Reset the receive count */
-//        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM * 2);
-
-//        if(Size == VT03_RX_BUF_NUM)
-//        {
-//            SCB_InvalidateDCache_by_Addr((uint32_t *)VT03_MultiRx_Buf[1], 32);
-//            VT03_Parse(VT03_MultiRx_Buf[1]);
-//        }
-//    }
-//}
 
 static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
-
-
+  uint8_t *rx_buf;
   if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
 	{
-		
+          rx_buf = Referee_System_Info_MultiRx_Buf[1];
 					__HAL_DMA_DISABLE(huart->hdmarx);
+                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
 
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
-				
-				  if(Size >= 10){
-						
-						// === ���������� D-Cache (ע�ⳤ���� 160) ===
-            SCB_InvalidateDCache_by_Addr((uint32_t *)Referee_System_Info_MultiRx_Buf[0], 160);
-						
-						    Referee_System_Frame_Update(Referee_System_Info_MultiRx_Buf[0]);
-				
-				        memset(Referee_System_Info_MultiRx_Buf[0],0,REFEREE_RXFRAME_LENGTH);
 
-				        __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH*2);
-          }
-				
+			  if(Size > 0U){
+
+						SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 160);
+
+						Referee_System_Frame_Update(rx_buf, Size);
+      }
+      __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH);
 	}
 	else
 	{
+        rx_buf = Referee_System_Info_MultiRx_Buf[0];
 				__HAL_DMA_DISABLE(huart->hdmarx);
-				
-				((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
-				
-		    if(Size >= 10){
-        
-						// === ���������� D-Cache (ע�ⳤ���� 160) ===
-            SCB_InvalidateDCache_by_Addr((uint32_t *)Referee_System_Info_MultiRx_Buf[1], 160);
-					
-			         Referee_System_Frame_Update(Referee_System_Info_MultiRx_Buf[1]);
-				
-				       memset(Referee_System_Info_MultiRx_Buf[1],0,REFEREE_RXFRAME_LENGTH);
+                while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
 
-				       __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH*2);
+				((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
+
+	    if(Size > 0U){
+
+						SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 160);
+
+						Referee_System_Frame_Update(rx_buf, Size);
       }
-					
+      __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH);
 	}
-  
 }
 
 /**
@@ -620,31 +641,39 @@ static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
  */
 static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
 {
+    uint8_t *rx_buf;
+
     /* Current memory buffer used is Memory 0 */
     if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
     {
+        rx_buf = VT03_MultiRx_Buf[1];
         __HAL_DMA_DISABLE(huart->hdmarx);
+        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM * 2);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM);
 
         if(Size == VT03_RX_BUF_NUM)
         {
-            SCB_InvalidateDCache_by_Addr((uint32_t *)VT03_MultiRx_Buf[0], 32); 
-            VT03_Parse(VT03_MultiRx_Buf[0]);
+            SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 32); 
+            VT03_Parse(rx_buf);
         }
+        __HAL_DMA_ENABLE(huart->hdmarx);
     }
     /* Current memory buffer used is Memory 1 */
     else
     {
+        rx_buf = VT03_MultiRx_Buf[0];
         __HAL_DMA_DISABLE(huart->hdmarx);
+        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM * 2);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM);
 
         if(Size == VT03_RX_BUF_NUM)
         {
-            SCB_InvalidateDCache_by_Addr((uint32_t *)VT03_MultiRx_Buf[1], 32);
-            VT03_Parse(VT03_MultiRx_Buf[1]);
+            SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 32);
+            VT03_Parse(rx_buf);
         }
+        __HAL_DMA_ENABLE(huart->hdmarx);
     }
 }
 
@@ -660,28 +689,30 @@ static void USER_USART10_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
     if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
     {
         __HAL_DMA_DISABLE(huart->hdmarx);
+        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN * 2U);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN);
 
         if ((Size > 0U) && (Size <= PID_AUTOTUNE_RX_DMA_BUF_LEN))
         {
             SCB_InvalidateDCache_by_Addr((uint32_t *)PID_AutoTune_MultiRx_Buf[0], PID_AUTOTUNE_RX_DMA_BUF_LEN);
             USART_PID_AutoTune_ProcessBuffer(PID_AutoTune_MultiRx_Buf[0], Size);
-            memset(PID_AutoTune_MultiRx_Buf[0], 0, PID_AUTOTUNE_RX_DMA_BUF_LEN);
         }
+        __HAL_DMA_ENABLE(huart->hdmarx);
     }
     else
     {
         __HAL_DMA_DISABLE(huart->hdmarx);
+        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
-        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN * 2U);
+        __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN);
 
         if ((Size > 0U) && (Size <= PID_AUTOTUNE_RX_DMA_BUF_LEN))
         {
             SCB_InvalidateDCache_by_Addr((uint32_t *)PID_AutoTune_MultiRx_Buf[1], PID_AUTOTUNE_RX_DMA_BUF_LEN);
             USART_PID_AutoTune_ProcessBuffer(PID_AutoTune_MultiRx_Buf[1], Size);
-            memset(PID_AutoTune_MultiRx_Buf[1], 0, PID_AUTOTUNE_RX_DMA_BUF_LEN);
         }
+        __HAL_DMA_ENABLE(huart->hdmarx);
     }
 }
 
@@ -752,6 +783,5 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,uint16_t Size)
   /* Enable DMA */
   __HAL_DMA_ENABLE(huart->hdmarx);
 }
-
 
 

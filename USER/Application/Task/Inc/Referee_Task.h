@@ -8,6 +8,32 @@
 #include "Referee_System.h"
 #include "robot_def.h"
 
+typedef struct
+{
+    uint8_t ui_tx_enabled;
+    uint8_t center_circle_added;
+    uint8_t last_graph_op;
+    uint8_t ui_seq;
+    uint8_t robot_color;
+    uint8_t robot_id;
+    uint16_t client_id;
+    uint8_t receiver_robot_id;
+    uint32_t ui_send_count;
+    uint32_t last_send_tick_ms;
+    uint16_t circle_x;
+    uint16_t circle_y;
+    uint16_t circle_radius;
+    uint8_t circle_color;
+    uint8_t circle_layer;
+    uint16_t last_tx_cmd_id;
+    uint16_t last_tx_sub_cmd_id;
+    uint16_t last_tx_len;
+    uint8_t last_tx_raw[32];
+} Referee_UI_Debug_t;
+
+extern uint8_t g_referee_ui_tx_enabled;
+extern Referee_UI_Debug_t g_referee_ui_debug;
+
 /**
  * @brief 初始化裁判系统交互任务(UI和多机通信)
  *

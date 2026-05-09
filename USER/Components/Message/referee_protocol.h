@@ -18,7 +18,7 @@
 #define REFEREE_SOF 0xA5 // 起始字节,协议固定为0xA5
 #define Robot_Red 0
 #define Robot_Blue 1
-#define Communicate_Data_LEN 5 // 自定义交互数据长度，该长度决定了我方发送和他方接收，自定义交互数据协议更改时只需要更改此宏定义即可
+#define Communicate_Data_LEN 5 // 机器人间自定义交互数据长度（0x0200~0x02FF，可按需求调整，最大112）
 
 #pragma pack(1)
 
@@ -90,13 +90,13 @@ typedef enum
 {
 	LEN_game_state = 11,						 // 0x0001
 	LEN_game_result = 1,						 // 0x0002
-	LEN_game_robot_HP = 32,						 // 0x0003
+	LEN_game_robot_HP = 16,						 // 0x0003
 	LEN_event_data = 4,							 // 0x0101
 	LEN_supply_projectile_action = 4,			 // 0x0102
 	LEN_game_robot_state = 13,					 // 0x0201
-	LEN_power_heat_data = 16,					 // 0x0202
+	LEN_power_heat_data = 14,					 // 0x0202
 	LEN_game_robot_pos = 16,					 // 0x0203
-	LEN_buff_musk = 6,							 // 0x0204
+	LEN_buff_musk = 8,							 // 0x0204
 	LEN_aerial_robot_energy = 2,				 // 0x0205
 	LEN_robot_hurt = 1,							 // 0x0206
 	LEN_shoot_data = 7,							 // 0x0207
@@ -125,22 +125,14 @@ typedef struct
 /* ID: 0x0003  Byte:  32    比赛机器人血量数据 */
 typedef struct
 {
-	uint16_t red_1_robot_HP;
-	uint16_t red_2_robot_HP;
-	uint16_t red_3_robot_HP;
-	uint16_t red_4_robot_HP;
-	uint16_t red_5_robot_HP;
-	uint16_t red_7_robot_HP;
-	uint16_t red_outpost_HP;
-	uint16_t red_base_HP;
-	uint16_t blue_1_robot_HP;
-	uint16_t blue_2_robot_HP;
-	uint16_t blue_3_robot_HP;
-	uint16_t blue_4_robot_HP;
-	uint16_t blue_5_robot_HP;
-	uint16_t blue_7_robot_HP;
-	uint16_t blue_outpost_HP;
-	uint16_t blue_base_HP;
+	uint16_t ally_1_robot_HP;
+	uint16_t ally_2_robot_HP;
+	uint16_t ally_3_robot_HP;
+	uint16_t ally_4_robot_HP;
+	uint16_t reserved;
+	uint16_t ally_7_robot_HP;
+	uint16_t ally_outpost_HP;
+	uint16_t ally_base_HP;
 } ext_game_robot_HP_t;
 
 /* ID: 0x0101  Byte:  4    场地事件数据 */
@@ -176,12 +168,11 @@ typedef struct
 /* ID: 0X0202  Byte: 16    实时功率热量数据 */
 typedef struct
 {
-	uint16_t chassis_voltage;
-	uint16_t chassis_current;
-	float chassis_power;
+	uint16_t reserved_1;
+	uint16_t reserved_2;
+	float reserved_3;
 	uint16_t buffer_energy;
 	uint16_t shooter_17mm_1_barrel_heat;
-	uint16_t shooter_17mm_2_barrel_heat;
 	uint16_t shooter_42mm_barrel_heat;
 } ext_power_heat_data_t;
 
@@ -198,10 +189,11 @@ typedef struct
 typedef struct
 {
 	uint8_t recovery_buff;
-	uint8_t cooling_buff;
+	uint16_t cooling_buff;
 	uint8_t defence_buff;
 	uint8_t vulnerability_buff;
 	uint16_t attack_buff;
+	uint8_t remaining_energy;
 } ext_buff_musk_t;
 
 /* ID: 0x0205  Byte:  2    空中机器人能量状态数据 */
@@ -270,6 +262,8 @@ typedef enum
 	UI_Data_ID_Draw5 = 0x103,
 	UI_Data_ID_Draw7 = 0x104,
 	UI_Data_ID_DrawChar = 0x110,
+	UI_Data_ID_SentryCmd = 0x120,
+	UI_Data_ID_RadarCmd = 0x121,
 
 	/* 自定义交互数据部分 */
 	Communicate_Data_ID = 0x0200,
@@ -335,6 +329,8 @@ typedef struct
 	uint32_t end_x : 11;
 	uint32_t end_y : 11;
 } Graph_Data_t;
+
+
 
 typedef struct
 {

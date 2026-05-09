@@ -32,58 +32,109 @@ __attribute__((section (".AXI_SRAM"), aligned(32))) uint8_t Referee_System_Info_
 Referee_System_Info_TypeDef Referee_System_Info;
 /* Private function prototypes -----------------------------------------------*/
 static uint32_t bit8TObit32(uint8_t change_info[4]);
-static uint32_t bit8TObit64(uint8_t change_info[8]);
+static uint64_t bit8TObit64(uint8_t change_info[8]);
 static float    bit8TOfloat32(uint8_t change_info[4]);
 static uint8_t bit32TObit8(uint8_t Index_need,uint32_t bit32);
 static int16_t bit8TObit16(uint8_t change_info[2]);
 static uint8_t bit16TObit8(uint8_t Index_need,int16_t bit16);
-static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef *Referee_System_Info);
+static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_TypeDef *Referee_System_Info);
+
+Referee_Debug_Info_t g_referee_debug_info;
 
 /**
   * @brief  Check if the referee system receives data correctly 
   * @param  *Buff: pointer to a array that contains the information of the received message
   * @retval none
   */
-void Referee_System_Frame_Update(uint8_t *Buff)
+void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len)
 {
-	Referee_System_Info.Index = 0;
-	Referee_System_Info.DataLength = 0;
-	/*Check the header frame */
-  while (Buff[Referee_System_Info.Index] == 0xA5)
-	{
-		/*CRC8 verification*/
-    if(Verify_CRC8_Check_Sum(&Buff[Referee_System_Info.Index],FrameHeader_Length) == true)
+  uint16_t data_len_field;
+  uint16_t frame_len;
+
+  g_referee_debug_info.rx_event_count++;
+  g_referee_debug_info.last_rx_size = rx_len;
+  g_referee_debug_info.last_frame_len = 0U;
+
+  if (Buff == NULL)
+  {
+    return;
+  }
+
+  if (rx_len > REFEREE_RXBUF_MAX_LEN)
+  {
+    rx_len = REFEREE_RXBUF_MAX_LEN;
+  }
+  memcpy(g_referee_debug_info.last_raw_data, Buff, rx_len);
+
+  Referee_System_Info.Index = 0U;
+  Referee_System_Info.DataLength = 0U;
+
+  while ((Referee_System_Info.Index + FrameHeader_Length) <= rx_len)
+  {
+    if (Buff[Referee_System_Info.Index] != 0xA5U)
     {
-			/*Update data length */
-      Referee_System_Info.DataLength = (uint16_t)(Buff[Referee_System_Info.Index+2]<<8 | Buff[Referee_System_Info.Index+1]) + FrameHeader_Length + CMDID_Length + CRC16_Length;
-      
-		  /*CRC16 verification*/
-			if(Verify_CRC16_Check_Sum(&Buff[Referee_System_Info.Index],Referee_System_Info.DataLength) == true)
-      {
-				/*Update the referee system data*/
-        Referee_System_Info_Update(Buff,&Referee_System_Info);
-      
-			}
-    
-		}else{
-			
-		 break;
-		
-		}
-		/*Continue updating	*/
-		Referee_System_Info.Index += Referee_System_Info.DataLength;
-  
-	}
+      g_referee_debug_info.header_miss_count++;
+      break;
+    }
+
+    if (Verify_CRC8_Check_Sum((uint8_t *)&Buff[Referee_System_Info.Index], FrameHeader_Length) != true)
+    {
+      g_referee_debug_info.crc8_fail_count++;
+      break;
+    }
+    g_referee_debug_info.crc8_ok_count++;
+
+    data_len_field = (uint16_t)((Buff[Referee_System_Info.Index + 2] << 8) |
+                                 Buff[Referee_System_Info.Index + 1]);
+    frame_len = (uint16_t)(data_len_field + FrameHeader_Length + CMDID_Length + CRC16_Length);
+
+    if (frame_len < (FrameHeader_Length + CMDID_Length + CRC16_Length))
+    {
+      g_referee_debug_info.frame_length_error_count++;
+      break;
+    }
+
+    if ((Referee_System_Info.Index + frame_len) > rx_len)
+    {
+      g_referee_debug_info.index_overflow_count++;
+      break;
+    }
+
+    Referee_System_Info.DataLength = frame_len;
+    g_referee_debug_info.last_frame_len = frame_len;
+
+    if (Verify_CRC16_Check_Sum((uint8_t *)&Buff[Referee_System_Info.Index], frame_len) == true)
+    {
+      g_referee_debug_info.crc16_ok_count++;
+      Referee_System_Info_Update(Buff, &Referee_System_Info);
+    }
+    else
+    {
+      g_referee_debug_info.crc16_fail_count++;
+    }
+
+    Referee_System_Info.Index += frame_len;
+  }
 
 }
+
 /**
   * @brief  Update the referee system data 
   * @param  *Buff: pointer to a array that contains the information of the received message
   * @param  *Referee_System_Info pointer to a array that contains the information of Referee_System
   * @retval None
   */
-static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef *Referee_System_Info)
+static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_TypeDef *Referee_System_Info)
 {
+  const uint8_t *payload = &Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length];
+  uint16_t payload_len = 0U;
+  uint16_t copy_len = 0U;
+
+  if (Referee_System_Info->DataLength > (FrameHeader_Length + CMDID_Length + CRC16_Length))
+  {
+    payload_len = (uint16_t)(Referee_System_Info->DataLength - FrameHeader_Length - CMDID_Length - CRC16_Length);
+  }
+
   switch (bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length]))
   {
 #ifdef GAME_STATUS_ID 
@@ -103,21 +154,14 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
 
 	#ifdef GAME_ROBOTHP_ID
     case GAME_ROBOTHP_ID:
-				Referee_System_Info->game_robot_HP.red_1_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length]);
-				Referee_System_Info->game_robot_HP.red_2_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 2]);
-				Referee_System_Info->game_robot_HP.red_3_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4]);
-				Referee_System_Info->game_robot_HP.red_4_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 6]);
-				Referee_System_Info->game_robot_HP.red_7_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 10]);
-				Referee_System_Info->game_robot_HP.red_outpost_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 12]);
-				Referee_System_Info->game_robot_HP.red_base_HP    = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 14]);
-
-				Referee_System_Info->game_robot_HP.blue_1_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 16]);
-				Referee_System_Info->game_robot_HP.blue_2_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 18]);
-				Referee_System_Info->game_robot_HP.blue_3_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 20]);
-				Referee_System_Info->game_robot_HP.blue_4_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 22]);
-				Referee_System_Info->game_robot_HP.blue_7_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 26]);
-				Referee_System_Info->game_robot_HP.blue_outpost_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 28]);
-				Referee_System_Info->game_robot_HP.blue_base_HP    = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 30]);
+				Referee_System_Info->game_robot_HP.ally_1_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length]);
+				Referee_System_Info->game_robot_HP.ally_2_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 2]);
+				Referee_System_Info->game_robot_HP.ally_3_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4]);
+				Referee_System_Info->game_robot_HP.ally_4_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 6]);
+				Referee_System_Info->game_robot_HP.reserved        = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 8]);
+				Referee_System_Info->game_robot_HP.ally_7_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 10]);
+				Referee_System_Info->game_robot_HP.ally_outpost_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 12]);
+				Referee_System_Info->game_robot_HP.ally_base_HP    = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 14]);
     break;
 #endif
 
@@ -161,8 +205,7 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
     case POWER_HEAT_ID:
 				Referee_System_Info->power_heat_data.buffer_energy      = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 8]);
 				Referee_System_Info->power_heat_data.shooter_17mm_1_barrel_heat = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 10]);
-				Referee_System_Info->power_heat_data.shooter_17mm_2_barrel_heat = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 12]);
-				Referee_System_Info->power_heat_data.shooter_42mm_barrel_heat   = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 14]);
+				Referee_System_Info->power_heat_data.shooter_42mm_barrel_heat   = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 12]);
     break;
 #endif
 
@@ -177,11 +220,11 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
 #ifdef ROBOT_BUFF_ID
     case ROBOT_BUFF_ID:
 				Referee_System_Info->buff.recovery_buff = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length];
-				Referee_System_Info->buff.cooling_buff  = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 1];
-				Referee_System_Info->buff.defence_buff  = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 2];
-				Referee_System_Info->buff.vulnerability_buff  = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 3];
-				Referee_System_Info->buff.attack_buff = bit8TObit16 (&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4]);
-				Referee_System_Info->buff.remaining_energy = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 5];
+				Referee_System_Info->buff.cooling_buff  = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 1]);
+				Referee_System_Info->buff.defence_buff  = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 3];
+				Referee_System_Info->buff.vulnerability_buff  = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4];
+				Referee_System_Info->buff.attack_buff = bit8TObit16 (&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 5]);
+				Referee_System_Info->buff.remaining_energy = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 7];
     break;
 #endif
 
@@ -212,6 +255,7 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
 #ifdef RFID_STATUS_ID
     case RFID_STATUS_ID:
       Referee_System_Info->rfid_status.rfid_status = bit8TObit32(&Buff[Referee_System_Info->Index+FrameHeader_Length+CMDID_Length]);
+      Referee_System_Info->rfid_status.rfid_status_2 = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4];
     break;
 #endif
 
@@ -234,12 +278,14 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
       Referee_System_Info->ground_robot_position.standard_3_y = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 20]);
       Referee_System_Info->ground_robot_position.standard_4_x = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 24]);
       Referee_System_Info->ground_robot_position.standard_4_y = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 28]);
+      Referee_System_Info->ground_robot_position.reserved_1   = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 32]);
+      Referee_System_Info->ground_robot_position.reserved_2   = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 36]);
     break;
 #endif
 
 #ifdef RADAR_MARAKING_DATA_ID
 	 case RADAR_MARAKING_DATA_ID :
-     Referee_System_Info->radar_mark_data.mark_progress = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length];
+     Referee_System_Info->radar_mark_data.mark_progress = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length]);
      
    break;
 #endif
@@ -256,6 +302,109 @@ static void Referee_System_Info_Update(uint8_t *Buff,Referee_System_Info_TypeDef
 		 Referee_System_Info->radar_info.radar_info = Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length];
 	 break;
 #endif	 
+
+#ifdef INTERACTIVE_DATA_ID
+    case INTERACTIVE_DATA_ID:
+    {
+      uint16_t interaction_data_len;
+      uint16_t user_len;
+      if (payload_len < 6U)
+      {
+        break;
+      }
+      Referee_System_Info->robot_interaction_data.data_cmd_id = bit8TObit16((uint8_t *)&payload[0]);
+      Referee_System_Info->robot_interaction_data.sender_id = bit8TObit16((uint8_t *)&payload[2]);
+      Referee_System_Info->robot_interaction_data.receiver_id = bit8TObit16((uint8_t *)&payload[4]);
+
+      interaction_data_len = (uint16_t)(Referee_System_Info->DataLength - FrameHeader_Length - CMDID_Length - CRC16_Length);
+      user_len = (interaction_data_len > 6U) ? (uint16_t)(interaction_data_len - 6U) : 0U;
+      if (user_len > sizeof(Referee_System_Info->robot_interaction_data.user_data))
+      {
+        user_len = sizeof(Referee_System_Info->robot_interaction_data.user_data);
+      }
+      memset(Referee_System_Info->robot_interaction_data.user_data, 0, sizeof(Referee_System_Info->robot_interaction_data.user_data));
+      memcpy(Referee_System_Info->robot_interaction_data.user_data, &payload[6], user_len);
+      break;
+    }
+#endif
+
+#ifdef CUSTOM_CONTROLLER_ID
+    case CUSTOM_CONTROLLER_ID:
+      memset(&Referee_System_Info->custom_controller_data, 0, sizeof(custom_robot_data_t));
+      copy_len = (payload_len < sizeof(custom_robot_data_t)) ? payload_len : sizeof(custom_robot_data_t);
+      memcpy(&Referee_System_Info->custom_controller_data, payload, copy_len);
+    break;
+#endif
+
+#ifdef MINIMAP_INTERACTIVE_ID
+    case MINIMAP_INTERACTIVE_ID:
+      if (payload_len < 12U)
+      {
+        break;
+      }
+      Referee_System_Info->map_command.target_position_x = bit8TOfloat32((uint8_t *)&payload[0]);
+      Referee_System_Info->map_command.target_position_y = bit8TOfloat32((uint8_t *)&payload[4]);
+      Referee_System_Info->map_command.commd_keyboard = payload[8];
+      Referee_System_Info->map_command.target_robot_ID = payload[9];
+      Referee_System_Info->map_command.cmd_source = bit8TObit16((uint8_t *)&payload[10]);
+    break;
+#endif
+
+#ifdef MINIMAP_RECV_ID
+    case MINIMAP_RECV_ID:
+      memset(&Referee_System_Info->map_robot_data, 0, sizeof(ext_client_map_command_t));
+      copy_len = (payload_len < sizeof(ext_client_map_command_t)) ? payload_len : sizeof(ext_client_map_command_t);
+      memcpy(&Referee_System_Info->map_robot_data, payload, copy_len);
+    break;
+#endif
+
+#ifdef CUSTOM_CONTROLLER_INTERACTIVE_ID
+    case CUSTOM_CONTROLLER_INTERACTIVE_ID:
+      memset(&Referee_System_Info->keyboard_mouse_control, 0, sizeof(custom_client_data_t));
+      copy_len = (payload_len < sizeof(custom_client_data_t)) ? payload_len : sizeof(custom_client_data_t);
+      memcpy(&Referee_System_Info->keyboard_mouse_control, payload, copy_len);
+    break;
+#endif
+
+#ifdef MAP_SENTRY_DATA_ID
+    case MAP_SENTRY_DATA_ID:
+      memset(&Referee_System_Info->map_sentry_data, 0, sizeof(map_sentry_data_t));
+      copy_len = (payload_len < sizeof(map_sentry_data_t)) ? payload_len : sizeof(map_sentry_data_t);
+      memcpy(&Referee_System_Info->map_sentry_data, payload, copy_len);
+    break;
+#endif
+
+#ifdef MAP_ROBOT_DATA_ID
+    case MAP_ROBOT_DATA_ID:
+      memset(&Referee_System_Info->custom_info, 0, sizeof(custom_info_t));
+      copy_len = (payload_len < sizeof(custom_info_t)) ? payload_len : sizeof(custom_info_t);
+      memcpy(&Referee_System_Info->custom_info, payload, copy_len);
+    break;
+#endif
+
+#ifdef CUSTOM_CONTROLLER_RECV_ID
+    case CUSTOM_CONTROLLER_RECV_ID:
+      memset(&Referee_System_Info->custom_controller_recv_data, 0, sizeof(robot_custom_data_t));
+      copy_len = (payload_len < sizeof(robot_custom_data_t)) ? payload_len : sizeof(robot_custom_data_t);
+      memcpy(&Referee_System_Info->custom_controller_recv_data, payload, copy_len);
+    break;
+#endif
+
+#ifdef ROBOT_TO_CUSTOM_CLIENT_ID
+    case ROBOT_TO_CUSTOM_CLIENT_ID:
+      memset(&Referee_System_Info->robot_to_custom_client_data, 0, sizeof(robot_custom_data_2_t));
+      copy_len = (payload_len < sizeof(robot_custom_data_2_t)) ? payload_len : sizeof(robot_custom_data_2_t);
+      memcpy(&Referee_System_Info->robot_to_custom_client_data, payload, copy_len);
+    break;
+#endif
+
+#ifdef CUSTOM_CLIENT_TO_ROBOT_ID
+    case CUSTOM_CLIENT_TO_ROBOT_ID:
+      memset(&Referee_System_Info->custom_client_to_robot_data, 0, sizeof(robot_custom_data_t));
+      copy_len = (payload_len < sizeof(robot_custom_data_t)) ? payload_len : sizeof(robot_custom_data_t);
+      memcpy(&Referee_System_Info->custom_client_to_robot_data, payload, copy_len);
+    break;
+#endif
 	 
     default:break;
   }
@@ -280,21 +429,25 @@ static uint32_t bit8TObit32(uint8_t change_info[4])
 	return u32val.bit32;
 }
 //------------------------------------------------------------------------------
-static uint32_t bit8TObit64(uint8_t change_info[8]){
+static uint64_t bit8TObit64(uint8_t change_info[8]){
  	union
 	{
-    uint64_t bit32;
-		uint8_t  byte[4];
+    uint64_t bit64;
+		uint8_t  byte[8];
 	}u64val;
 
   u64val.byte[0] = change_info[0];
   u64val.byte[1] = change_info[1];
   u64val.byte[2] = change_info[2];
   u64val.byte[3] = change_info[3];
+  u64val.byte[4] = change_info[4];
+  u64val.byte[5] = change_info[5];
+  u64val.byte[6] = change_info[6];
+  u64val.byte[7] = change_info[7];
 
-	return u64val.bit32;
-
+	return u64val.bit64;
 }
+
 /**
  * @brief  transform the bit8 to float32
 */
@@ -365,6 +518,11 @@ static uint8_t bit16TObit8(uint8_t Index_need,int16_t bit16)
 	return u16val.byte[Index_need];
 }
 //------------------------------------------------------------------------------
+
+const Referee_Debug_Info_t *Referee_System_GetDebugInfo(void)
+{
+  return &g_referee_debug_info;
+}
 
 
 

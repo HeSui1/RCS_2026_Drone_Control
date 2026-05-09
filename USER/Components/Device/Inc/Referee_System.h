@@ -23,6 +23,7 @@
 /* Exported defines ----------------------------------------------------------*/
 
 #define REFEREE_RXFRAME_LENGTH  136
+#define REFEREE_RXBUF_MAX_LEN   160U
 
 /**
  * @brief Referee Communication protocol format
@@ -59,11 +60,19 @@
 #define INTERACTIVE_DATA_ID               0x0301U  /*!< robot interactive data */
 #define CUSTOM_CONTROLLER_ID              0x0302U  /*!< custom controller data */
 #define MINIMAP_INTERACTIVE_ID            0x0303U  /*!< mini map interactive data */
-#define KEYMOUSE_INFO_ID                  0x0304U  /*!< key mouse data according the image transmission */
 #define MINIMAP_RECV_ID                   0x0305U  /*!< mini map receive data */
 #define CUSTOM_CONTROLLER_INTERACTIVE_ID  0x0306U  /*!< mini map receive data */
 #define MAP_SENTRY_DATA_ID                0x0307U  /*!< mini map sentry path */
 #define MAP_ROBOT_DATA_ID                 0x0308U  /*!< mini map robot  path */
+#define CUSTOM_CONTROLLER_RECV_ID         0x0309U  /*!< custom controller receive robot data */
+#define ROBOT_TO_CUSTOM_CLIENT_ID         0x0310U  /*!< robot send custom client data */
+#define CUSTOM_CLIENT_TO_ROBOT_ID         0x0311U  /*!< custom client send robot data */
+#define RADAR_WIRELESS_POS_ID             0x0A01U
+#define RADAR_WIRELESS_HP_ID              0x0A02U
+#define RADAR_WIRELESS_BULLET_ID          0x0A03U
+#define RADAR_WIRELESS_MACRO_ID           0x0A04U
+#define RADAR_WIRELESS_EVENT_ID           0x0A05U
+#define RADAR_WIRELESS_BUFF_ID            0x0A06U
 /**
  * @brief Robot id
  */
@@ -168,23 +177,14 @@ typedef struct
  */
 typedef struct
 {
-  uint16_t red_1_robot_HP;   /*!< Red Hero HP */
-  uint16_t red_2_robot_HP;   /*!< Red Engineer HP */
-  uint16_t red_3_robot_HP;   /*!< Red 3 Infantry HP */
-  uint16_t red_4_robot_HP;   /*!< Red 4 Infantry HP */
-  uint16_t red_reserved;
-  uint16_t red_7_robot_HP;   /*!< Red Sentry HP */
-  uint16_t red_outpost_HP;   /*!< Red Outpost HP */
-  uint16_t red_base_HP;      /*!< Red Base HP */
-
-  uint16_t blue_1_robot_HP;   /*!< Blue Hero HP */
-  uint16_t blue_2_robot_HP;   /*!< Blue Engineer HP */
-  uint16_t blue_3_robot_HP;   /*!< Blue 3 Infantry HP */
-  uint16_t blue_4_robot_HP;   /*!< Blue 4 Infantry HP */
-  uint16_t blue_reserved;
-  uint16_t blue_7_robot_HP;   /*!< Blue Sentry HP */
-  uint16_t blue_outpost_HP;   /*!< Blue Outpost HP */
-  uint16_t blue_base_HP;      /*!< Blue Base HP */
+  uint16_t ally_1_robot_HP;
+  uint16_t ally_2_robot_HP;
+  uint16_t ally_3_robot_HP;
+  uint16_t ally_4_robot_HP;
+  uint16_t reserved;
+  uint16_t ally_7_robot_HP;
+  uint16_t ally_outpost_HP;
+  uint16_t ally_base_HP;
 } game_robot_HP_t;
 
 /**
@@ -301,7 +301,6 @@ typedef struct
 {
   uint16_t buffer_energy;
   uint16_t shooter_17mm_1_barrel_heat;
-  uint16_t shooter_17mm_2_barrel_heat;
   uint16_t shooter_42mm_barrel_heat;
 } power_heat_data_t;
 
@@ -318,10 +317,10 @@ typedef struct
 /**
  * @brief typedef structure that contains the information of robot buff data, id: 0x0204U
  */
-typedef union
+typedef struct
 {
   uint8_t recovery_buff;
-  uint8_t cooling_buff;
+  uint16_t cooling_buff;
   uint8_t defence_buff;
   uint8_t vulnerability_buff;
   uint16_t attack_buff;
@@ -369,9 +368,10 @@ typedef  struct
 /**
  * @brief typedef structure that contains the information of RFID status, id: 0x0209U
  */
-typedef union
+typedef struct
 {
  uint32_t rfid_status;
+ uint8_t rfid_status_2;
 }rfid_status_t;
 
 /**
@@ -398,6 +398,8 @@ typedef struct
   float standard_3_y;
   float standard_4_x;
   float standard_4_y;
+  float reserved_1;
+  float reserved_2;
 }ground_robot_position_t;
 
 /**
@@ -405,7 +407,7 @@ typedef struct
  */
 typedef struct
 {
-  uint8_t mark_progress;
+  uint16_t mark_progress;
 }radar_mark_data_t;
 
 /**
@@ -431,7 +433,7 @@ typedef struct{
  uint16_t data_cmd_id;
  uint16_t sender_id;
  uint16_t receiver_id;
- uint8_t user_data[113];
+ uint8_t user_data[112];
 }robot_interaction_data_t;
 /**
  * @brief typedef structure that contains the information of custom controller interactive, id: 0x0302U
@@ -451,10 +453,9 @@ typedef struct
    */
   float target_position_x;
   float target_position_y;
-  float target_position_z;
-
   uint8_t commd_keyboard;
-  uint16_t target_robot_ID;   /* is 0 when transmit position data */
+  uint8_t target_robot_ID;
+  uint16_t cmd_source;
 } ext_robot_command_t;
 
 /**
@@ -462,9 +463,30 @@ typedef struct
  */
 typedef struct
 {
-  uint16_t target_robot_ID;
-  float target_position_x;
-  float target_position_y;
+  uint16_t opponent_hero_position_x;
+  uint16_t opponent_hero_position_y;
+  uint16_t opponent_engineer_position_x;
+  uint16_t opponent_engineer_position_y;
+  uint16_t opponent_infantry_3_position_x;
+  uint16_t opponent_infantry_3_position_y;
+  uint16_t opponent_infantry_4_position_x;
+  uint16_t opponent_infantry_4_position_y;
+  uint16_t opponent_aerial_position_x;
+  uint16_t opponent_aerial_position_y;
+  uint16_t opponent_sentry_position_x;
+  uint16_t opponent_sentry_position_y;
+  uint16_t ally_hero_position_x;
+  uint16_t ally_hero_position_y;
+  uint16_t ally_engineer_position_x;
+  uint16_t ally_engineer_position_y;
+  uint16_t ally_infantry_3_position_x;
+  uint16_t ally_infantry_3_position_y;
+  uint16_t ally_infantry_4_position_x;
+  uint16_t ally_infantry_4_position_y;
+  uint16_t ally_aerial_position_x;
+  uint16_t ally_aerial_position_y;
+  uint16_t ally_sentry_position_x;
+  uint16_t ally_sentry_position_y;
 } ext_client_map_command_t;
 
 /**
@@ -479,6 +501,23 @@ typedef struct
  uint16_t mouse_right:4;
  uint16_t reserved;
 }custom_client_data_t;
+
+typedef struct
+{
+  uint16_t sender_id;
+  uint16_t receiver_id;
+  uint8_t user_data[30];
+} custom_info_t;
+
+typedef struct
+{
+  uint8_t data[30];
+} robot_custom_data_t;
+
+typedef struct
+{
+  uint8_t data[300];
+} robot_custom_data_2_t;
 
 /**
  * @brief typedef structure that contains the information of sentry path, id: 0x0307U
@@ -496,6 +535,7 @@ typedef struct
   uint16_t start_position_y;
   int8_t delta_x[49];
   int8_t delta_y[49];
+  uint16_t sender_id;
 }map_sentry_data_t;
 
 typedef struct
@@ -591,6 +631,37 @@ typedef struct
     radar_info_t  radar_info;
 #endif
 
+#ifdef INTERACTIVE_DATA_ID
+    robot_interaction_data_t robot_interaction_data;
+#endif
+#ifdef CUSTOM_CONTROLLER_ID
+    custom_robot_data_t custom_controller_data;
+#endif
+#ifdef MINIMAP_INTERACTIVE_ID
+    ext_robot_command_t map_command;
+#endif
+#ifdef MINIMAP_RECV_ID
+    ext_client_map_command_t map_robot_data;
+#endif
+#ifdef CUSTOM_CONTROLLER_INTERACTIVE_ID
+    custom_client_data_t keyboard_mouse_control;
+#endif
+#ifdef MAP_SENTRY_DATA_ID
+    map_sentry_data_t map_sentry_data;
+#endif
+#ifdef MAP_ROBOT_DATA_ID
+    custom_info_t custom_info;
+#endif
+#ifdef CUSTOM_CONTROLLER_RECV_ID
+    robot_custom_data_t custom_controller_recv_data;
+#endif
+#ifdef ROBOT_TO_CUSTOM_CLIENT_ID
+    robot_custom_data_2_t robot_to_custom_client_data;
+#endif
+#ifdef CUSTOM_CLIENT_TO_ROBOT_ID
+    robot_custom_data_t custom_client_to_robot_data;
+#endif
+
   /* === 用于指示裁判系统底层是否已经就绪 === */
   uint8_t init_flag;
 }Referee_System_Info_TypeDef;
@@ -648,7 +719,24 @@ extern __attribute__((section (".AXI_SRAM"), aligned(32))) uint8_t Referee_Syste
 extern Referee_System_Info_TypeDef Referee_System_Info;
 
 /* Exported functions prototypes ---------------------------------------------*/
-extern void Referee_System_Frame_Update(uint8_t *Buff);
+typedef struct
+{
+  uint32_t rx_event_count;
+  uint32_t crc8_ok_count;
+  uint32_t crc8_fail_count;
+  uint32_t crc16_ok_count;
+  uint32_t crc16_fail_count;
+  uint32_t header_miss_count;
+  uint32_t frame_length_error_count;
+  uint32_t index_overflow_count;
+  uint16_t last_rx_size;
+  uint16_t last_frame_len;
+  uint8_t last_raw_data[REFEREE_RXBUF_MAX_LEN];
+} Referee_Debug_Info_t;
+
+extern Referee_Debug_Info_t g_referee_debug_info;
+extern void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len);
+extern const Referee_Debug_Info_t *Referee_System_GetDebugInfo(void);
 
 extern uint8_t UI_Seq;
 

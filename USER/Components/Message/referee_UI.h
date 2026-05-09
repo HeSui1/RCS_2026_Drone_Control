@@ -67,7 +67,10 @@ void UICharDraw(String_Data_t *graph, char graphname[3], uint32_t Graph_Operate,
 
 //void UIGraphRefresh(referee_id_t *_id, int cnt, ...);
 void UIGraphRefresh(referee_id_t *_id, Graph_Data_t *graph);
+void UIGraphRefreshBatch(referee_id_t *_id, Graph_Data_t *graphs, uint8_t cnt);
 
 void UICharRefresh(referee_id_t *_id, String_Data_t string_Data);
+void UISentryCommandSend(referee_id_t *_id, uint32_t command_value);
+void UIRadarCommandSend(referee_id_t *_id, uint8_t command_value);
 
 #endif
