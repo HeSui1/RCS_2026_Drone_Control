@@ -18,6 +18,106 @@ Subscriber_t *gimbal_sub;                  // cmd控制消息订阅者
 Gimbal_Upload_Data_s gimbal_feedback_data; // 回传给cmd的云台状态信息
 Gimbal_Ctrl_Cmd_s gimbal_cmd_recv;         // 来自cmd的控制信息
 float pitch_target_rad =0;
+static float yaw_target_vel_ff_deg = 0.0f;
+static float yaw_target_acc_ff_deg = 0.0f;
+volatile float gimbal_yaw_vel_ff_gain = 1.f;
+volatile float gimbal_yaw_acc_ff_gain = 0.f;
+volatile float gimbal_pitch_vel_ff_gain = 1.f;
+volatile float gimbal_pitch_acc_ff_gain = 0.f;
+
+#define GIMBAL_PID_PROFILE_A 0U
+#define GIMBAL_PID_PROFILE_B 1U
+#define GIMBAL_PID_PROFILE_SELECT GIMBAL_PID_PROFILE_A
+
+static const PID_Init_Config_s gimbal_yaw_angle_pid_profiles[2] = {
+    [GIMBAL_PID_PROFILE_A] = {
+        .Kp = 25.0f,
+        .Ki = 0.0f,
+        .Kd = 0.03f,
+        .DeadBand = 0.1f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 150.0f,
+        .MaxOut = 500.0f,
+    },
+    [GIMBAL_PID_PROFILE_B] = {
+        .Kp = 18.0f,
+        .Ki = 0.0f,
+        .Kd = 0.03f,
+        .DeadBand = 0.1f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 120.0f,
+        .MaxOut = 400.0f,
+    },
+};
+
+static const PID_Init_Config_s gimbal_yaw_speed_pid_profiles[2] = {
+    [GIMBAL_PID_PROFILE_A] = {
+        .Kp = 70.0f,
+        .Ki = 100.0f,
+        .Kd = 0.0f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 3500.0f,
+        .MaxOut = 12500.0f,
+        .DeadBand = 0.0f,
+    },
+    [GIMBAL_PID_PROFILE_B] = {
+        .Kp = 70.0f,
+        .Ki = 100.0f,
+        .Kd = 0.0f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 3500.0f,
+        .MaxOut = 12500.0f,
+        .DeadBand = 0.0f,
+    },
+};
+
+static const PID_Init_Config_s gimbal_pitch_angle_pid_profiles[2] = {
+    [GIMBAL_PID_PROFILE_A] = {
+        .Kp = 18.0f,
+        .Ki = 0.03f,
+        .Kd = 0.03f,
+        .MaxOut = 120.0f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 20.0f,
+        .DeadBand = 0.01f,
+    },
+    [GIMBAL_PID_PROFILE_B] = {
+        .Kp = 18.0f,
+        .Ki = 0.03f,
+        .Kd = 0.03f,
+        .MaxOut = 120.0f,
+        .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
+        .IntegralLimit = 15.0f,
+        .DeadBand = 0.001f,
+    },
+};
+
+static const PID_Init_Config_s gimbal_pitch_speed_pid_profiles[2] = {
+    [GIMBAL_PID_PROFILE_A] = {
+        .Kp = 0.024f,
+        .Ki = 0.8f,
+        .Kd = 0.0f,
+        .MaxOut = 2.8f,
+        .DeadBand = 0.1f,
+        .IntegralLimit = 3.0f,
+        .Improve = PID_Integral_Limit | PID_ChangingIntegrationRate | PID_Trapezoid_Intergral,
+        .CoefA = 5.0f,
+        .CoefB = 1.0f,
+    },
+    [GIMBAL_PID_PROFILE_B] = {
+        .Kp = 0.025f,
+        .Ki = 0.06f,
+        .Kd = 0.0f,
+        .MaxOut = 2.8f,
+        .DeadBand = 0.1f,
+        .IntegralLimit = 2.0f,
+        .Improve = PID_Integral_Limit | PID_ChangingIntegrationRate | PID_Trapezoid_Intergral | PID_DerivativeFilter,
+      .Output_LPF_RC = 0.01f,  
+			.CoefA = 5.0f,
+        .CoefB = 1.0f,
+
+    },
+};
 
 extern GimbalToVision_t gimbal_tx_data;
 
@@ -39,7 +139,7 @@ void Update_Gimbal_To_Vision_Packet(void) {
 
     gimbal_tx_data.mode = 1;
 
-    gimbal_tx_data.bullet_speed = 15.0f; 
+    gimbal_tx_data.bullet_speed = 25.0f; 
     gimbal_tx_data.bullet_count = 0;     
 
     MiniPC_Transmit_Info();
@@ -47,6 +147,7 @@ void Update_Gimbal_To_Vision_Packet(void) {
 
 void GimbalInit()
 {   
+    const uint8_t pid_profile = GIMBAL_PID_PROFILE_SELECT;
     gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
     // YAW
     Motor_Init_Config_s yaw_config = {
@@ -55,26 +156,6 @@ void GimbalInit()
             .tx_id = 2,
         },
         .controller_param_init_config = {
-            .angle_PID = {
-                .Kp = 25, // 8
-                .Ki = 0,
-                .Kd = 0.05,
-                .DeadBand = 0.1,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 150,
-
-                .MaxOut = 500,
-            },
-            .speed_PID = {
-                .Kp = 100,  // 50
-                .Ki = 150, // 200
-                .Kd = 0,
-                .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-                .IntegralLimit = 5000,
-                .MaxOut = 10000,
-							  .DeadBand = 0,
-            },
-
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
             // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
             .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[2],
@@ -89,30 +170,21 @@ void GimbalInit()
 
         },
         .motor_type = GM6020};
+    yaw_config.controller_param_init_config.angle_PID = gimbal_yaw_angle_pid_profiles[pid_profile];
+    yaw_config.controller_param_init_config.speed_PID = gimbal_yaw_speed_pid_profiles[pid_profile];
 
     yaw_motor = DJIMotorInit(&yaw_config);
+    yaw_motor->motor_controller.speed_feedforward_ptr = &yaw_target_vel_ff_deg;
+    yaw_motor->motor_controller.current_feedforward_ptr = &yaw_target_acc_ff_deg;
 				
-//		DM_Motor_Init_Config_s dm_pitch_config = {
-//						.motor_type = DM3507,
-//						.control_mode = POSITION_VELOCITY,         
-//						.can_init_config = {
-//								.can_handle = &hfdcan1,   
 
-//								.tx_id = 0x02,            //CAN ID 
-//								.rx_id = 0x02,            //Master ID 
-//						}
-
-
-//				};						
-//				// 电机对total_angle闭环,上电时为零,会保持静止,收到遥控器数据再动		
-			// 替换为之前的 MIT 模式双环配置（完全使用你之前的安全参数）
 			DM_Motor_Init_Config_s dm_pitch_config = {
 					.motor_type = DM3507,
 					.control_mode = MIT,
 					.param_limits = {
 							.P_MAX = 12.566f, 
 							.V_MAX = 50.0f,   
-							.T_MAX = 2.0f,    
+							.T_MAX = 3.0f,    
 					},
 					.can_init_config = {
 							.can_handle = &hfdcan1,   
@@ -122,52 +194,11 @@ void GimbalInit()
 					// --- 绑定反馈来源 ---
 					.angle_feedback_ptr = &gimba_IMU_data->Pitch,
 					.speed_feedback_ptr = &gimba_IMU_data->Gyro[IMU_GYRO_INDEX_PITCH],
+                    .speed_feedback_lpf_alpha = 0.45f,
 					
-					// --- 填入原有的 PID 参数 ---
-//					.angle_pid_config = {
-//							.Kp = 25.0f, 
-//							.Ki = 0.3f,
-//							.Kd = 0.5f, 
-//							.MaxOut = 150.0f, 
-//							.Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-//							.IntegralLimit = 20,
-//							.DeadBand = 0.1,
-//					},
-//					.speed_pid_config = {
-//							.Kp = 0.011f, 
-//							.Ki = 0.05f,  
-//							.Kd = 0.0f,
-//							.MaxOut = 2.0f, 
-//							.DeadBand = 0.0f,
-//							.IntegralLimit = 1.0f,
-//							.Improve = PID_Integral_Limit | PID_Trapezoid_Intergral,
-//							.CoefA = 5.0f, .CoefB = 1.0f, .Output_LPF_RC = 0.005f
-//					}
-
-
-
-					// --- 填入原有的 PID 参数 ---
-					.angle_pid_config = {
-							.Kp = 25.0f, 
-							.Ki = 0.0f,
-							.Kd = 0.5f, 
-							.MaxOut = 150.0f, 
-							.Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-							.IntegralLimit = 20,
-							.DeadBand = 0.1,
-					},
-					.speed_pid_config = {
-							.Kp = 0.011f, 
-							.Ki = 0.05f,  
-							.Kd = 0.0f,
-							.MaxOut = 2.0f, 
-							.DeadBand = 0.1f,
-							.IntegralLimit = 3.f,
-							.Improve = PID_Integral_Limit | PID_ChangingIntegrationRate | PID_Trapezoid_Intergral,
-							.CoefA = 5.0f, .CoefB = 1.0f, .Output_LPF_RC = 0.005f
-					}
-
 			};	
+    dm_pitch_config.angle_pid_config = gimbal_pitch_angle_pid_profiles[pid_profile];
+    dm_pitch_config.speed_pid_config = gimbal_pitch_speed_pid_profiles[pid_profile];
 			pitch_dm_motor = DM_Motor_Init(&dm_pitch_config);
 				
 			gimbal_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
@@ -183,6 +214,11 @@ void GimbalTask()
 		pitch_target_rad = gimbal_cmd_recv.pitch;
   float yaw_target_deg = gimbal_cmd_recv.yaw * RadiansToDegrees;
   float pitch_target_deg = gimbal_cmd_recv.pitch * RadiansToDegrees;
+  // 前馈增益先保守起步，后续可在调试中逐步放大观察效果。
+  yaw_target_vel_ff_deg = gimbal_cmd_recv.yaw_vel * RadiansToDegrees * gimbal_yaw_vel_ff_gain;
+  yaw_target_acc_ff_deg = gimbal_cmd_recv.yaw_acc * RadiansToDegrees * gimbal_yaw_acc_ff_gain;
+  float pitch_target_vel_ff_deg = gimbal_cmd_recv.pitch_vel * RadiansToDegrees * gimbal_pitch_vel_ff_gain;
+  float pitch_target_torque_ff = gimbal_cmd_recv.pitch_acc * RadiansToDegrees * gimbal_pitch_acc_ff_gain;
 
 
     switch (gimbal_cmd_recv.gimbal_mode)
@@ -202,6 +238,7 @@ void GimbalTask()
 
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
+        yaw_motor->motor_settings.feedforward_flag = SPEED_FEEDFORWARD | CURRENT_FEEDFORWARD;
 
         DJIMotorSetRef(yaw_motor, yaw_target_deg); // 控制链统一使用rad，到电机层再转换为deg
 
@@ -211,6 +248,7 @@ void GimbalTask()
         } else {
 
             //DM_Motor_Set_PosVel_Target(pitch_dm_motor, pitch_target_rad, 0.5f);
+						DM_Motor_Set_Target_Feedforward(pitch_dm_motor, pitch_target_vel_ff_deg, pitch_target_torque_ff);
 						DM_Motor_Set_Target_Angle(pitch_dm_motor, pitch_target_deg);
 				}
         break;
@@ -223,6 +261,7 @@ void GimbalTask()
 						
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
+        yaw_motor->motor_settings.feedforward_flag = SPEED_FEEDFORWARD | CURRENT_FEEDFORWARD;
 
 
         DJIMotorSetRef(yaw_motor, yaw_target_deg); // 控制链统一使用rad，到电机层再转换为deg
@@ -233,6 +272,7 @@ void GimbalTask()
             DM_Motor_Command(pitch_dm_motor, Motor_Enable);
         } else {
             //DM_Motor_Set_PosVel_Target(pitch_dm_motor, pitch_target_rad, 0.5f);
+						DM_Motor_Set_Target_Feedforward(pitch_dm_motor, pitch_target_vel_ff_deg, pitch_target_torque_ff);
 						DM_Motor_Set_Target_Angle(pitch_dm_motor, pitch_target_deg);
         }
 		

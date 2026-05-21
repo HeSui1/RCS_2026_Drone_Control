@@ -2,6 +2,7 @@
 #include "Referee_System.h"
 #include "referee_UI.h"
 #include "judgement_ui_compat.h"
+#include "Control_Task.h"
 #include "cmsis_os.h"
 #include "main.h"
 #include "VT03.h"
@@ -33,6 +34,7 @@ static void DeterminRobotID(void);
 static void MyUIRefresh(Referee_System_Info_TypeDef *ref_info, Referee_Interactive_info_t *_Interactive_data);
 static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data);
 static void RobotModeTest(Referee_Interactive_info_t *_Interactive_data);
+static void RebuildCompatTextUI(referee_id_t *id, uint8_t force_add);
 #ifndef REFEREE_UI_TX_ENABLE_DEFAULT
 #define REFEREE_UI_TX_ENABLE_DEFAULT 1U
 #endif
@@ -40,7 +42,16 @@ uint8_t g_referee_ui_tx_enabled = REFEREE_UI_TX_ENABLE_DEFAULT;
 static uint8_t g_center_circle_added = 0U; 
 static uint8_t g_last_key_g = 0U;
 static uint8_t g_ui_force_refresh = 0U;
+static uint32_t g_last_pitch_ui_tick_ms = 0U;
+static uint8_t g_ui_text_refresh_toggle = 0U;
+static uint16_t g_last_ui_robot_id = 0U;
+static uint16_t g_last_ui_client_id = 0U;
 Referee_UI_Debug_t g_referee_ui_debug = {0};
+
+void Referee_UI_RequestRefresh(void)
+{
+    g_ui_force_refresh = 1U;
+}
 
 /**
  * @brief 初始化裁判系统交互任务
@@ -126,6 +137,28 @@ static void DeterminRobotID(void)
     g_referee_ui_debug.receiver_robot_id = referee_recv_info->referee_id.Receiver_Robot_ID;
 }
 
+static void RebuildCompatTextUI(referee_id_t *id, uint8_t force_add)
+{
+    if (id == NULL)
+    {
+        return;
+    }
+
+    JudgementUICompat_DrawPitchText(id, g_ui_pitch_deg, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawVT03Status(id, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawGimbalEnable(id, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawFireMode(id, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawFrictionCurrent(id, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawLoaderCurrent(id, force_add);
+    osDelay(40);
+    JudgementUICompat_DrawRecoverStatus(id, force_add);
+}
+
 /**
  * @brief UI 静态初始化，在 RTOS 任务死循环前调用一次
  */
@@ -140,18 +173,25 @@ void MyUIInit(void)
     {
         vTaskDelete(NULL); 
     }
-    
-    while (referee_recv_info->robot_status.robot_id == 0)
+
+    DeterminRobotID();
+    JudgementUICompat_Init();
+    g_center_circle_added = 0U;
+    g_last_pitch_ui_tick_ms = HAL_GetTick();
+    g_ui_text_refresh_toggle = 0U;
+    g_last_ui_robot_id = referee_recv_info->referee_id.Robot_ID;
+    g_last_ui_client_id = referee_recv_info->referee_id.Cilent_ID;
+
+    if ((referee_recv_info->referee_id.Robot_ID == 0U) ||
+        (referee_recv_info->referee_id.Cilent_ID == 0U))
     {
-        osDelay(100);
+        return;
     }
-    DeterminRobotID(); 
 
     // 1. 清空残留
     UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
     osDelay(200); 
-    
-    JudgementUICompat_Init();
+
     JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
     g_center_circle_added = 1U;
     g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
@@ -161,6 +201,8 @@ void MyUIInit(void)
     // 防丢包，重发一次
     osDelay(150);
     JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
+    osDelay(40);
+    RebuildCompatTextUI(&referee_recv_info->referee_id, 1U);
     g_referee_ui_debug.last_graph_op = UI_Graph_Change;
     g_referee_ui_debug.ui_send_count++;
     g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
@@ -358,8 +400,6 @@ void Referee_Task(void const * argument)
 
     if (g_referee_ui_tx_enabled != 0U)
     {
-        UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
-        osDelay(500);
         MyUIInit();
     }
 
@@ -370,6 +410,30 @@ void Referee_Task(void const * argument)
         DeterminRobotID();
         if (g_referee_ui_tx_enabled != 0U)
         {
+            uint16_t current_robot_id = referee_recv_info->referee_id.Robot_ID;
+            uint16_t current_client_id = referee_recv_info->referee_id.Cilent_ID;
+            uint8_t ids_valid = ((current_robot_id != 0U) && (current_client_id != 0U)) ? 1U : 0U;
+
+            if (ids_valid != 0U)
+            {
+                if ((g_last_ui_robot_id != 0U) &&
+                    ((g_last_ui_robot_id != current_robot_id) || (g_last_ui_client_id != current_client_id)))
+                {
+                    g_ui_force_refresh = 1U;
+                }
+
+                g_last_ui_robot_id = current_robot_id;
+                g_last_ui_client_id = current_client_id;
+            }
+            else
+            {
+                g_center_circle_added = 0U;
+                g_ui_text_refresh_toggle = 0U;
+                g_last_pitch_ui_tick_ms = HAL_GetTick();
+                g_last_ui_robot_id = 0U;
+                g_last_ui_client_id = 0U;
+            }
+
             uint8_t key_g = ((vt03_info.is_lost == false) && (vt03_info.parsed.key.g != 0U)) ? 1U : 0U;
             if ((key_g != 0U) && (g_last_key_g == 0U))
             {
@@ -377,34 +441,75 @@ void Referee_Task(void const * argument)
             }
             g_last_key_g = key_g;
 
-            if (g_ui_force_refresh != 0U)
+            if ((ids_valid != 0U) && (g_ui_force_refresh != 0U))
             {
                 JudgementUICompat_DeleteAll(&referee_recv_info->referee_id);
                 g_center_circle_added = 0U;
+                g_ui_text_refresh_toggle = 0U;
+                g_last_pitch_ui_tick_ms = 0U;
                 osDelay(120);
                 g_ui_force_refresh = 0U;
             }
 
             uint8_t force_add = (g_center_circle_added == 0U) ? 1U : 0U;
-            JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, force_add);
-            g_center_circle_added = 1U;
-            g_referee_ui_debug.last_graph_op = (force_add != 0U) ? UI_Graph_ADD : UI_Graph_Change;
-            g_referee_ui_debug.ui_send_count++;
-            g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
-            g_referee_ui_debug.circle_x = 960U;
-            g_referee_ui_debug.circle_y = 450U;
-            g_referee_ui_debug.circle_radius = 22U;
-            g_referee_ui_debug.circle_color = UI_Color_Main;
-            g_referee_ui_debug.circle_layer = 2U;
+            if ((ids_valid != 0U) && (force_add != 0U))
+            {
+                JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
+                osDelay(40);
+                RebuildCompatTextUI(&referee_recv_info->referee_id, 1U);
+                g_center_circle_added = 1U;
+                g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
+                g_referee_ui_debug.ui_send_count++;
+                g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
+                g_last_pitch_ui_tick_ms = HAL_GetTick();
+                g_referee_ui_debug.circle_x = 960U;
+                g_referee_ui_debug.circle_y = 450U;
+                g_referee_ui_debug.circle_radius = 22U;
+                g_referee_ui_debug.circle_color = UI_Color_Main;
+                g_referee_ui_debug.circle_layer = 2U;
+            }
+            else if ((ids_valid != 0U) && ((HAL_GetTick() - g_last_pitch_ui_tick_ms) >= 50U))
+            {
+                if (g_ui_text_refresh_toggle == 0U)
+                {
+                    JudgementUICompat_DrawPitchText(&referee_recv_info->referee_id, g_ui_pitch_deg, 0U);
+                }
+                else if (g_ui_text_refresh_toggle == 1U)
+                {
+                    JudgementUICompat_DrawVT03Status(&referee_recv_info->referee_id, 0U);
+                }
+                else if (g_ui_text_refresh_toggle == 2U)
+                {
+                    JudgementUICompat_DrawFireMode(&referee_recv_info->referee_id, 0U);
+                }
+                else if (g_ui_text_refresh_toggle == 3U)
+                {
+                    JudgementUICompat_DrawGimbalEnable(&referee_recv_info->referee_id, 0U);
+                }
+                else if (g_ui_text_refresh_toggle == 4U)
+                {
+                    JudgementUICompat_DrawFrictionCurrent(&referee_recv_info->referee_id, 0U);
+                }
+                else if (g_ui_text_refresh_toggle == 5U)
+                {
+                    JudgementUICompat_DrawLoaderCurrent(&referee_recv_info->referee_id, 0U);
+                }
+                else
+                {
+                    JudgementUICompat_DrawRecoverStatus(&referee_recv_info->referee_id, 0U);
+                }
+                g_last_pitch_ui_tick_ms = HAL_GetTick();
+                g_ui_text_refresh_toggle = (uint8_t)((g_ui_text_refresh_toggle + 1U) % 7U);
+                g_referee_ui_debug.ui_send_count++;
+                g_referee_ui_debug.last_send_tick_ms = g_last_pitch_ui_tick_ms;
+            }
         }
 
         g_referee_ui_debug.ui_tx_enabled = g_referee_ui_tx_enabled;
         g_referee_ui_debug.center_circle_added = g_center_circle_added;
         g_referee_ui_debug.ui_seq = UI_Seq;
         
-        // 每隔 1 秒发一次
-        osDelay(1000);			
-        osDelay(1);
+        osDelay(10);
     }
 //    /* USER CODE END Referee_Task */
 }

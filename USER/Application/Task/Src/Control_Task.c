@@ -33,14 +33,25 @@
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
 #define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
-#define GIMBAL_PITCH_MAX_RAD (11.0f * DegreesToRadians)
+#define GIMBAL_PITCH_MAX_RAD (22.0f * DegreesToRadians)
 #define GIMBAL_PITCH_MIN_RAD (-18.0f * DegreesToRadians)
 #define VT03_RC_GIMBAL_STEP_RAD (0.0002f * DegreesToRadians)
 #define VT03_MOUSE_GIMBAL_STEP_RAD (0.005f * DegreesToRadians)
+#define CONTROL_TASK_PERIOD_S 0.005f
 #define VISION_AIM_NEAR_ZERO_RAD (1.0f * DegreesToRadians)
 #define VISION_AIM_ZERO_SNAP_DELTA_RAD (6.0f * DegreesToRadians)
 #define VISION_AIM_REACQUIRE_DELTA_RAD (4.0f * DegreesToRadians)
 #define VISION_AIM_REACQUIRE_FRAMES 3U
+
+volatile float g_mouse_yaw_vel_ff_gain = 0.7f;
+volatile float g_mouse_pitch_vel_ff_gain = 0.6f;
+volatile float g_ui_pitch_deg = 0.0f;
+volatile uint8_t g_ui_fire_mode_selected = LOAD_1_BULLET;
+volatile uint8_t g_ui_loader_mode_state = LOAD_STOP;
+volatile uint8_t g_ui_friction_state = FRICTION_OFF;
+volatile uint8_t g_ui_gimbal_enabled_state = 0U;
+volatile int16_t g_ui_friction_current = 0;
+volatile int16_t g_ui_loader_current = 0;
 
 /* cmd应用包含的模块实例指针和交互信息存储*/
 #ifdef GIMBAL_BOARD // 对双板的兼容,条件编译
@@ -229,7 +240,9 @@ static void VisionAimTracker_Update(void)
 static void RemoteControlSet()
 {
     static uint8_t last_pause_state = 0;
+    static uint8_t last_trigger_state = 0;
     uint8_t auto_aim_enabled = vt03_info.parsed.rc.pause;
+    shoot_cmd_send.bullet_speed = (Bullet_Speed_e)25;
     // ========================================================
     // 1. 软开关逻辑 (fn_1 按键边沿检测)
     // ========================================================
@@ -264,6 +277,10 @@ static void RemoteControlSet()
             VisionAimTracker_Update();
             gimbal_cmd_send.yaw = vision_aim_tracker.hold_yaw_rad;
             gimbal_cmd_send.pitch = vision_aim_tracker.hold_pitch_rad;
+            gimbal_cmd_send.yaw_vel = vision_rx_data.yaw_vel;
+            gimbal_cmd_send.yaw_acc = vision_rx_data.yaw_acc;
+            gimbal_cmd_send.pitch_vel = vision_rx_data.pitch_vel;
+            gimbal_cmd_send.pitch_acc = vision_rx_data.pitch_acc;
         }
         else
         {
@@ -271,8 +288,12 @@ static void RemoteControlSet()
             // ch_3 控制 Yaw：负数向左，正数向右。
             gimbal_cmd_send.yaw -= VT03_RC_GIMBAL_STEP_RAD * (float)vt03_info.parsed.rc.ch_3;
 
-            // ch_1 控制 Pitch：正数向上，负数向下。
-            gimbal_cmd_send.pitch += VT03_RC_GIMBAL_STEP_RAD * (float)vt03_info.parsed.rc.ch_1;
+            // ch_1 控制 Pitch：正数向上时目标角减小，负数向下时目标角增大。
+            gimbal_cmd_send.pitch -= VT03_RC_GIMBAL_STEP_RAD * (float)vt03_info.parsed.rc.ch_1;
+            gimbal_cmd_send.yaw_vel = 0.0f;
+            gimbal_cmd_send.yaw_acc = 0.0f;
+            gimbal_cmd_send.pitch_vel = 0.0f;
+            gimbal_cmd_send.pitch_acc = 0.0f;
         }
 
         // Pitch 轴软件限位 (必须保留，防止扯断线)
@@ -319,38 +340,58 @@ static void RemoteControlSet()
         rc_fire_mode = (rc_fire_mode + 1) % 3; // 在 0, 1, 2 之间循环
     }
     last_fn_2_state = vt03_info.parsed.rc.fn_2; // 更新状态
-		
-// 扳机按下时，根据当前选择的模式下发指令
-    if (vt03_info.parsed.rc.trigger == 1) 
+    if (rc_fire_mode == 0U)
     {
-        if (rc_fire_mode == 0) 
-        {
-            shoot_cmd_send.load_mode = LOAD_1_BULLET;
-            shoot_cmd_send.shoot_rate = 0; // 单发由底层控制步数，不需要设速度
-        }
-        else if (rc_fire_mode == 1) 
-        {
-            shoot_cmd_send.load_mode = LOAD_3_BULLET;
-            shoot_cmd_send.shoot_rate = 0;
-        }
-        else if (rc_fire_mode == 2) 
-        {
-            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-            shoot_cmd_send.shoot_rate = 25; // 连发时设定满速射频
-        }
+        g_ui_fire_mode_selected = LOAD_1_BULLET;
     }
-    else if (vt03_info.parsed.rc.wheel < -50) // 拨轮向下推过死区：退弹
+    else if (rc_fire_mode == 1U)
+    {
+        g_ui_fire_mode_selected = LOAD_3_BULLET;
+    }
+    else
+    {
+        g_ui_fire_mode_selected = LOAD_BURSTFIRE;
+    }
+		
+    // 默认不拨弹；单发/三发只在扳机按下边沿触发一次任务，连发按住持续有效。
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.shoot_rate = 0;
+
+    // 退弹始终允许，不受摩擦轮状态限制。
+    if (vt03_info.parsed.rc.wheel < -50) // 拨轮向下推过死区：退弹
     {
         shoot_cmd_send.load_mode = LOAD_REVERSE;
         // 线性映射：从 -50 到 -660 映射到 0~25 的速度等级
         float rate = (float)(-vt03_info.parsed.rc.wheel - 50) / 610.0f * 25.0f;
         shoot_cmd_send.shoot_rate = (uint8_t)rate;
     }
+    // 扳机优先执行发射；单发/三发为边沿触发，连发为电平触发。
+    else if ((shoot_cmd_send.friction_mode == FRICTION_ON) && (vt03_info.parsed.rc.trigger == 1))
+    {
+        if (rc_fire_mode == 2) 
+        {
+            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+            shoot_cmd_send.shoot_rate = 25; // 连发时设定满速射频
+        }
+        else if (last_trigger_state == 0U)
+        {
+            if (rc_fire_mode == 0)
+            {
+                shoot_cmd_send.load_mode = LOAD_1_BULLET;
+            }
+            else if (rc_fire_mode == 1)
+            {
+                shoot_cmd_send.load_mode = LOAD_3_BULLET;
+            }
+        }
+    }
     else // 无操作时停止拨弹
     {
         shoot_cmd_send.load_mode = LOAD_STOP;
         shoot_cmd_send.shoot_rate = 0;
     }
+
+    last_trigger_state = vt03_info.parsed.rc.trigger;
 }
 
 /**
@@ -359,17 +400,19 @@ static void RemoteControlSet()
 static void MouseKeySet()
 {
     static uint8_t last_press_r_state = 0;
+    static uint8_t last_press_l_state = 0;
+    static VT03_Key_t last_key = {0}; // 静态变量，记录上一帧的键盘状态
+    VT03_Key_t cur_key = vt03_info.parsed.key; // 获取当前键盘状态
     // ========================================================
-    // 1. 软开关逻辑 (复用 fn_1 使能云台)
+    // 1. 软开关逻辑 (复用 fn_1，并支持 V 键边沿切换)
     // ========================================================
-    if (vt03_info.parsed.rc.fn_1 == 1 && last_fn_1_state == 0) {
+    if ((vt03_info.parsed.rc.fn_1 == 1 && last_fn_1_state == 0) ||
+        (cur_key.v && !last_key.v)) {
         gimbal_enabled = !gimbal_enabled; 
     }
     last_fn_1_state = vt03_info.parsed.rc.fn_1;
     // ========================================================
-    static VT03_Key_t last_key = {0}; // 静态变量，记录上一帧的键盘状态
-    VT03_Key_t cur_key = vt03_info.parsed.key; // 获取当前键盘状态
-		
+
     // 如果云台未使能，强制失能并退出计算
     if (!gimbal_enabled) {
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
@@ -383,6 +426,7 @@ static void MouseKeySet()
             VisionAimTracker_Reset();
             last_press_r_state = 0;
         }
+        last_press_l_state = 0;
         last_key = cur_key;
         return; 
     }
@@ -399,6 +443,10 @@ static void MouseKeySet()
         VisionAimTracker_Update();
 			gimbal_cmd_send.yaw   = vision_aim_tracker.hold_yaw_rad;
       gimbal_cmd_send.pitch = vision_aim_tracker.hold_pitch_rad;
+      gimbal_cmd_send.yaw_vel = vision_rx_data.yaw_vel;
+      gimbal_cmd_send.yaw_acc = vision_rx_data.yaw_acc;
+      gimbal_cmd_send.pitch_vel = vision_rx_data.pitch_vel;
+      gimbal_cmd_send.pitch_acc = vision_rx_data.pitch_acc;
     if (gimbal_cmd_send.pitch > GIMBAL_PITCH_MAX_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MAX_RAD;
     else if (gimbal_cmd_send.pitch < GIMBAL_PITCH_MIN_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MIN_RAD;
         last_press_r_state = 1;
@@ -415,8 +463,14 @@ static void MouseKeySet()
     // 2. 鼠标控制云台 (鼠标位移增量直接叠加到目标角度)
     // ========================================================
     // 这里的 0.005f 是鼠标灵敏度，你需要根据上车后的实际手感去放大或缩小
-    gimbal_cmd_send.yaw -= VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.x; 
-    gimbal_cmd_send.pitch += VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.y;
+    float mouse_yaw_delta_rad = -VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.x;
+    float mouse_pitch_delta_rad = -VT03_MOUSE_GIMBAL_STEP_RAD * (float)vt03_info.parsed.mouse.y;
+    gimbal_cmd_send.yaw += mouse_yaw_delta_rad; 
+    gimbal_cmd_send.pitch += mouse_pitch_delta_rad;
+    gimbal_cmd_send.yaw_vel = (mouse_yaw_delta_rad / CONTROL_TASK_PERIOD_S) * g_mouse_yaw_vel_ff_gain;
+    gimbal_cmd_send.yaw_acc = 0.0f;
+    gimbal_cmd_send.pitch_vel = (mouse_pitch_delta_rad / CONTROL_TASK_PERIOD_S) * g_mouse_pitch_vel_ff_gain;
+    gimbal_cmd_send.pitch_acc = 0.0f;
 
     // Pitch 轴软件限位
     if (gimbal_cmd_send.pitch > GIMBAL_PITCH_MAX_RAD) gimbal_cmd_send.pitch = GIMBAL_PITCH_MAX_RAD;
@@ -427,24 +481,30 @@ static void MouseKeySet()
     // 3. 键盘按键边沿检测与状态切换
 
 
-    // --- Z 键：切换弹速 (15 -> 18 -> 30) ---
-    static uint8_t speed_state = 0;
-    if (cur_key.z && !last_key.z) { // 检测到 Z 键刚被按下
-        speed_state = (speed_state + 1) % 3;
-    }
-    if (speed_state == 0) shoot_cmd_send.bullet_speed = 15;
-    else if (speed_state == 1) shoot_cmd_send.bullet_speed = 18;
-    else shoot_cmd_send.bullet_speed = 30;
+    // 固定弹速语义值为 25，不再支持键盘切换弹速。
+    shoot_cmd_send.bullet_speed = (Bullet_Speed_e)25;
 
     // --- E 键：切换发射模式 (停止 -> 单发 -> 3连发 -> 持续连发) ---
     static uint8_t fire_mode = 0;
     if (cur_key.e && !last_key.e) {
         fire_mode = (fire_mode + 1) % 4;
     }
-    if (fire_mode == 0) shoot_cmd_send.load_mode = LOAD_STOP;
-    else if (fire_mode == 1) shoot_cmd_send.load_mode = LOAD_1_BULLET;
-    else if (fire_mode == 2) shoot_cmd_send.load_mode = LOAD_3_BULLET;
-    else shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    if (fire_mode == 1U)
+    {
+        g_ui_fire_mode_selected = LOAD_1_BULLET;
+    }
+    else if (fire_mode == 2U)
+    {
+        g_ui_fire_mode_selected = LOAD_3_BULLET;
+    }
+    else if (fire_mode == 3U)
+    {
+        g_ui_fire_mode_selected = LOAD_BURSTFIRE;
+    }
+    else
+    {
+        g_ui_fire_mode_selected = LOAD_STOP;
+    }
 
     // --- R 键：开关弹舱 ---
     static uint8_t lid_state = 0;
@@ -453,9 +513,9 @@ static void MouseKeySet()
     }
     shoot_cmd_send.lid_mode = lid_state ? LID_OPEN : LID_CLOSE;
 
-    // --- F 键：开关摩擦轮 ---
+    // --- C 键：开关摩擦轮 ---
     static uint8_t fric_state = 0;
-    if (cur_key.f && !last_key.f) {
+    if (cur_key.c && !last_key.c) {
         fric_state = !fric_state;
     }
     shoot_cmd_send.friction_mode = fric_state ? FRICTION_ON : FRICTION_OFF;
@@ -463,7 +523,7 @@ static void MouseKeySet()
 
 
 // ========================================================
-    // 3. 键盘按键边沿检测与状态切换 (WASD 飞手沟通灯语)
+    // 3. 键盘按键边沿检测与状态切换 (WSZX 飞手沟通灯语)
     // ========================================================
     uint16_t mid_led = WS2812B_NUM_LEDS / 2;
     bool led_need_update = false; // 【修复点2】：引入标志位，防止单周期多次刷灯
@@ -482,14 +542,14 @@ static void MouseKeySet()
         }
         led_need_update = true;
     }
-    // --- A 键：向左飞 ---
-    else if (cur_key.a && !last_key.a) {
+    // --- Z 键：向左飞 ---
+    else if (cur_key.z && !last_key.z) {
         for(uint16_t i = 0; i < mid_led; i++) WS2812B_SetPixelColor(i, 255, 0, 255); 
         for(uint16_t i = mid_led; i < WS2812B_NUM_LEDS; i++) WS2812B_SetPixelColor(i, 0, 0, 0); 
         led_need_update = true;
     }
-    // --- D 键：向右飞 ---
-    else if (cur_key.d && !last_key.d) {
+    // --- X 键：向右飞 ---
+    else if (cur_key.x && !last_key.x) {
         for(uint16_t i = 0; i < mid_led; i++) WS2812B_SetPixelColor(i, 0, 0, 0); 
         for(uint16_t i = mid_led; i < WS2812B_NUM_LEDS; i++) WS2812B_SetPixelColor(i, 0, 255, 0); 
         led_need_update = true;
@@ -498,9 +558,9 @@ static void MouseKeySet()
     // --- 松开所有按键时恢复待机颜色 ---
     // 【修复点4】：增加括号明确优先级
     if ((!cur_key.w && last_key.w) || (!cur_key.s && last_key.s) || 
-        (!cur_key.a && last_key.a) || (!cur_key.d && last_key.d)) {
+        (!cur_key.z && last_key.z) || (!cur_key.x && last_key.x)) {
         
-        if(!cur_key.w && !cur_key.s && !cur_key.a && !cur_key.d) {
+        if(!cur_key.w && !cur_key.s && !cur_key.z && !cur_key.x) {
             for(uint16_t i = 0; i < WS2812B_NUM_LEDS; i++) {
                 WS2812B_SetPixelColor(i, 10, 10, 10); 
             }
@@ -521,18 +581,36 @@ static void MouseKeySet()
     // ========================================================
     // 4. 鼠标左键发射逻辑
     // ========================================================
-    // 如果按住了鼠标左键，强行覆盖 E 键的模式，开启最高射速连发
-    if (vt03_info.parsed.mouse.press_l) {
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-        shoot_cmd_send.shoot_rate = 25; 
-    } 
-    // 如果没按左键，但 E 键切到了持续连发模式，也维持连发
-    else if (fire_mode == 3) {
+    // 默认不发射；单发/三发只在左键按下边沿触发一次任务，连发按住持续有效。
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.shoot_rate = 0;
+
+    if (cur_key.q)
+    {
+        shoot_cmd_send.load_mode = LOAD_REVERSE;
         shoot_cmd_send.shoot_rate = 25;
-    } 
-    else {
-        shoot_cmd_send.shoot_rate = 0; // 单发或三连发由底层任务去控制拨弹电机步数
     }
+    else if ((shoot_cmd_send.friction_mode == FRICTION_ON) && vt03_info.parsed.mouse.press_l)
+    {
+        if (fire_mode == 3)
+        {
+            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+            shoot_cmd_send.shoot_rate = 25;
+        }
+        else if (!last_press_l_state)
+        {
+            if (fire_mode == 1)
+            {
+                shoot_cmd_send.load_mode = LOAD_1_BULLET;
+            }
+            else if (fire_mode == 2)
+            {
+                shoot_cmd_send.load_mode = LOAD_3_BULLET;
+            }
+        }
+    }
+
+    last_press_l_state = vt03_info.parsed.mouse.press_l;
 	}
 
     // 注意：底盘 WASD 的运动控制还没写，留到之后单独处理底盘时再补充！
@@ -612,6 +690,12 @@ void Control_Task(void const * argument)
 #endif // GIMBAL_BOARD
 	     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
 	     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
+         g_ui_pitch_deg = gimbal_fetch_data.gimbal_imu_data.PitchRad / DegreesToRadians;
+         g_ui_loader_mode_state = shoot_cmd_send.load_mode;
+         g_ui_friction_state = shoot_cmd_send.friction_mode;
+         g_ui_gimbal_enabled_state = gimbal_enabled ? 1U : 0U;
+         g_ui_friction_current = shoot_fetch_data.friction_current;
+         g_ui_loader_current = shoot_fetch_data.loader_current;
 
 	    // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
 	    CalcOffsetAngle();

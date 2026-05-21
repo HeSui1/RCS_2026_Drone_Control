@@ -32,7 +32,7 @@
 #define PITCH_MAX_ANGLE 0           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 #define PITCH_MIN_ANGLE 0           // 云台竖直方向最小角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
 // 发射参数
-#define ONE_BULLET_DELTA_ANGLE 36    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
+#define ONE_BULLET_DELTA_ANGLE 51.5    // 发射一发弹丸拨盘转动的距离,由机械设计图纸给出
 #define REDUCTION_RATIO_LOADER 36.0f // 2006拨盘电机的减速比,英雄需要修改为3508的19.0f
 #define NUM_PER_CIRCLE 10            // 拨盘一圈的装载量
 // 机器人底盘修改的参数,单位为mm(毫米)
@@ -164,6 +164,10 @@ typedef struct
 { // 云台角度控制
     float yaw;
     float pitch;
+    float yaw_vel;
+    float yaw_acc;
+    float pitch_vel;
+    float pitch_acc;
     float chassis_rotate_wz;
 
     gimbal_mode_e gimbal_mode;
@@ -222,8 +226,8 @@ typedef struct
 
 typedef struct
 {
-    // code to go here
-    // ...
+    int16_t friction_current;
+    int16_t loader_current;
 } Shoot_Upload_Data_s;
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)

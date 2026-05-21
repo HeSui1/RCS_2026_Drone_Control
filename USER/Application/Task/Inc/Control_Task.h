@@ -51,4 +51,11 @@ typedef struct
 } Control_Info_Typedef;
 
 extern Control_Info_Typedef Control_Info;
+extern volatile float g_ui_pitch_deg;
+extern volatile uint8_t g_ui_fire_mode_selected;
+extern volatile uint8_t g_ui_loader_mode_state;
+extern volatile uint8_t g_ui_friction_state;
+extern volatile uint8_t g_ui_gimbal_enabled_state;
+extern volatile int16_t g_ui_friction_current;
+extern volatile int16_t g_ui_loader_current;
 #endif //CONTROL_TASK_H

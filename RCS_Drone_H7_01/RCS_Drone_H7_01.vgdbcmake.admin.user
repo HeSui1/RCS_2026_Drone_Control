@@ -13,29 +13,6 @@
     <MemoryWindowPreferences />
     <e>
       <e32>
-        <c>pitch_dm_motor</c>
-        <b>com.sysprogs.types.builtin.HexInt32</b>
-        <f>true</f>
-        <e>
-          <ComparisonMode>Equals</ComparisonMode>
-          <Enabled>false</Enabled>
-        </e>
-        <h>false</h>
-        <g>true</g>
-        <a>false</a>
-      </e32>
-      <e32>
-        <c>imu</c>
-        <f>true</f>
-        <e>
-          <ComparisonMode>Equals</ComparisonMode>
-          <Enabled>false</Enabled>
-        </e>
-        <h>false</h>
-        <g>false</g>
-        <a>false</a>
-      </e32>
-      <e32>
         <c>gimba_IMU_data</c>
         <b>com.sysprogs.types.builtin.HexInt32</b>
         <f>true</f>
@@ -55,11 +32,11 @@
           <Enabled>false</Enabled>
         </e>
         <h>false</h>
-        <g>false</g>
+        <g>true</g>
         <a>false</a>
       </e32>
       <e32>
-        <c>yaw_deg_vision</c>
+        <c>Referee_System_Info</c>
         <f>true</f>
         <e>
           <ComparisonMode>Equals</ComparisonMode>
@@ -70,7 +47,7 @@
         <a>false</a>
       </e32>
       <e32>
-        <c>pitch_deg_vision</c>
+        <c>gimbal_cmd_recv</c>
         <f>true</f>
         <e>
           <ComparisonMode>Equals</ComparisonMode>
@@ -81,19 +58,7 @@
         <a>false</a>
       </e32>
       <e32>
-        <c>loader</c>
-        <b>com.sysprogs.types.builtin.HexInt32</b>
-        <f>true</f>
-        <e>
-          <ComparisonMode>Equals</ComparisonMode>
-          <Enabled>false</Enabled>
-        </e>
-        <h>false</h>
-        <g>false</g>
-        <a>false</a>
-      </e32>
-      <e32>
-        <c>loader_target_angle</c>
+        <c>g_mouse_yaw_vel_ff_gain</c>
         <b>com.sysprogs.types.builtin.Float32</b>
         <f>true</f>
         <e>
@@ -105,29 +70,7 @@
         <a>false</a>
       </e32>
       <e32>
-        <c>target_speed</c>
-        <f>true</f>
-        <e>
-          <ComparisonMode>Equals</ComparisonMode>
-          <Enabled>false</Enabled>
-        </e>
-        <h>false</h>
-        <g>false</g>
-        <a>false</a>
-      </e32>
-      <e32>
-        <c>dji_motor_instance</c>
-        <f>true</f>
-        <e>
-          <ComparisonMode>Equals</ComparisonMode>
-          <Enabled>false</Enabled>
-        </e>
-        <h>false</h>
-        <g>true</g>
-        <a>false</a>
-      </e32>
-      <e32>
-        <c>loader</c>
+        <c>pitch_dm_motor</c>
         <b>com.sysprogs.types.builtin.HexInt32</b>
         <f>true</f>
         <e>
@@ -139,7 +82,20 @@
         <a>false</a>
       </e32>
       <e32>
-        <c>vision_rx_data</c>
+        <c>yaw_motor</c>
+        <b>com.sysprogs.types.builtin.HexInt32</b>
+        <f>true</f>
+        <e>
+          <ComparisonMode>Equals</ComparisonMode>
+          <Enabled>false</Enabled>
+        </e>
+        <h>false</h>
+        <g>true</g>
+        <a>false</a>
+      </e32>
+      <e32>
+        <c>g_mouse_pitch_vel_ff_gain</c>
+        <b>com.sysprogs.types.builtin.Float32</b>
         <f>true</f>
         <e>
           <ComparisonMode>Equals</ComparisonMode>
@@ -159,7 +115,29 @@
         <a>com.sysprogs.SpecificVariables</a>
         <b>
           <e32>
-            <c>gimba_IMU_data-&gt;PitchRad</c>
+            <c>Referee_System_Info.referee_id</c>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>false</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>Referee_System_Info.shoot_data</c>
+            <f>true</f>
+            <e>
+              <ComparisonMode>Equals</ComparisonMode>
+              <Enabled>false</Enabled>
+            </e>
+            <h>false</h>
+            <g>false</g>
+            <a>false</a>
+          </e32>
+          <e32>
+            <c>gimbal_cmd_recv.yaw</c>
             <b>com.sysprogs.types.builtin.Float32</b>
             <f>true</f>
             <e>
@@ -171,55 +149,7 @@
             <a>false</a>
           </e32>
           <e32>
-            <c>gimba_IMU_data-&gt;YawRad</c>
-            <b>com.sysprogs.types.builtin.Float32</b>
-            <f>true</f>
-            <e>
-              <ComparisonMode>Equals</ComparisonMode>
-              <Enabled>false</Enabled>
-            </e>
-            <h>true</h>
-            <g>false</g>
-            <a>false</a>
-          </e32>
-          <e32>
-            <c>vision_rx_data.yaw</c>
-            <b>com.sysprogs.types.builtin.Float32</b>
-            <f>true</f>
-            <e>
-              <ComparisonMode>Equals</ComparisonMode>
-              <Enabled>false</Enabled>
-            </e>
-            <h>true</h>
-            <g>false</g>
-            <a>false</a>
-          </e32>
-          <e32>
-            <c>vision_rx_data.pitch</c>
-            <b>com.sysprogs.types.builtin.Float32</b>
-            <f>true</f>
-            <e>
-              <ComparisonMode>Equals</ComparisonMode>
-              <Enabled>false</Enabled>
-            </e>
-            <h>true</h>
-            <g>false</g>
-            <a>false</a>
-          </e32>
-          <e32>
-            <c>vision_rx_data.yaw</c>
-            <b>com.sysprogs.types.builtin.Float32</b>
-            <f>true</f>
-            <e>
-              <ComparisonMode>Equals</ComparisonMode>
-              <Enabled>false</Enabled>
-            </e>
-            <h>true</h>
-            <g>false</g>
-            <a>false</a>
-          </e32>
-          <e32>
-            <c>vision_rx_data.pitch</c>
+            <c>gimbal_cmd_recv.pitch</c>
             <b>com.sysprogs.types.builtin.Float32</b>
             <f>true</f>
             <e>

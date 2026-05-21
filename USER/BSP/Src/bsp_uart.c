@@ -26,9 +26,16 @@
 
 #define PID_AUTOTUNE_RX_DMA_BUF_LEN 128U
 #define PID_AUTOTUNE_RX_BUF_LEN 96U
+#define UART_DMA_DISABLE_WAIT_MAX 10000U
+#define REFEREE_UART_RX_TIMEOUT_MS 300U
+#define VT03_UART_RX_TIMEOUT_MS 120U
+#define UART_RECOVER_MIN_INTERVAL_MS 100U
 
 __attribute__((section (".AXI_SRAM"), aligned(32)))
 static uint8_t PID_AutoTune_MultiRx_Buf[2][PID_AUTOTUNE_RX_DMA_BUF_LEN];
+static BSP_UART_Comm_State_t g_bsp_uart_comm_state;
+static volatile uint8_t g_referee_rebuild_pending = 0U;
+static volatile uint8_t g_referee_recovered_event = 0U;
 
 /**
  * @brief ����ϵͳ���ݷ��ͺ��� (������Ĺ���)
@@ -471,6 +478,10 @@ static void USER_USART2_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
 static void USER_USART3_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
 
 static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *, uint32_t *, uint32_t *, uint32_t );
+static uint8_t USART_RxDMA_DisableAndWait(UART_HandleTypeDef *huart);
+static void USART_RxDMA_ClearFlags(UART_HandleTypeDef *huart);
+static void USART_RxDMA_Recover(UART_HandleTypeDef *huart);
+static void USART_RxLink_Update(UART_HandleTypeDef *huart);
 
 
 /**
@@ -479,6 +490,15 @@ static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *, uint32_t *, uint3
   * @retval None
   */
 void BSP_USART_Init(void){
+    uint32_t now_ms = HAL_GetTick();
+
+    memset(&g_bsp_uart_comm_state, 0, sizeof(g_bsp_uart_comm_state));
+    g_bsp_uart_comm_state.referee_last_rx_tick_ms = now_ms;
+    g_bsp_uart_comm_state.referee_last_recover_tick_ms = now_ms;
+    g_bsp_uart_comm_state.vt03_last_rx_tick_ms = now_ms;
+    g_bsp_uart_comm_state.vt03_last_recover_tick_ms = now_ms;
+    g_referee_rebuild_pending = 0U;
+    g_referee_recovered_event = 0U;
 
 	USART_RxDMA_MultiBuffer_Init(&huart1,(uint32_t *)Referee_System_Info_MultiRx_Buf[0],(uint32_t *)Referee_System_Info_MultiRx_Buf[1],REFEREE_RXFRAME_LENGTH);
 	
@@ -493,6 +513,116 @@ void BSP_USART_Init(void){
 
 }
 
+static uint8_t USART_RxDMA_DisableAndWait(UART_HandleTypeDef *huart)
+{
+    DMA_Stream_TypeDef *stream;
+    uint32_t wait_cnt = UART_DMA_DISABLE_WAIT_MAX;
+
+    if ((huart == NULL) || (huart->hdmarx == NULL))
+    {
+        return 0U;
+    }
+
+    stream = (DMA_Stream_TypeDef *)huart->hdmarx->Instance;
+    __HAL_DMA_DISABLE(huart->hdmarx);
+
+    while ((stream->CR & DMA_SxCR_EN) != 0U)
+    {
+        if (wait_cnt-- == 0U)
+        {
+            return 0U;
+        }
+    }
+
+    return 1U;
+}
+
+static void USART_RxLink_Update(UART_HandleTypeDef *huart)
+{
+    uint32_t now_ms = HAL_GetTick();
+
+    if (huart == &huart1)
+    {
+        g_bsp_uart_comm_state.referee_last_rx_tick_ms = now_ms;
+        g_bsp_uart_comm_state.referee_rx_online = 1U;
+        if (g_referee_rebuild_pending != 0U)
+        {
+            g_referee_rebuild_pending = 0U;
+            g_referee_recovered_event = 1U;
+            Referee_UI_RequestRefresh();
+        }
+    }
+    else if (huart == &huart7)
+    {
+        g_bsp_uart_comm_state.vt03_last_rx_tick_ms = now_ms;
+        g_bsp_uart_comm_state.vt03_rx_online = 1U;
+    }
+}
+
+static void USART_RxDMA_ClearFlags(UART_HandleTypeDef *huart)
+{
+    if (huart == NULL)
+    {
+        return;
+    }
+
+    __HAL_UART_CLEAR_PEFLAG(huart);
+    __HAL_UART_CLEAR_FEFLAG(huart);
+    __HAL_UART_CLEAR_NEFLAG(huart);
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    __HAL_UART_CLEAR_IDLEFLAG(huart);
+}
+
+static void USART_RxDMA_Recover(UART_HandleTypeDef *huart)
+{
+    uint32_t now_ms = HAL_GetTick();
+
+    if (huart == NULL)
+    {
+        return;
+    }
+
+    USART_RxDMA_ClearFlags(huart);
+    huart->ErrorCode = HAL_UART_ERROR_NONE;
+
+    if (huart == &huart1)
+    {
+        g_bsp_uart_comm_state.referee_last_recover_tick_ms = now_ms;
+        g_bsp_uart_comm_state.referee_recover_count++;
+        g_bsp_uart_comm_state.referee_rx_online = 0U;
+        g_referee_rebuild_pending = 1U;
+        USART_RxDMA_MultiBuffer_Init(&huart1,
+                                     (uint32_t *)Referee_System_Info_MultiRx_Buf[0],
+                                     (uint32_t *)Referee_System_Info_MultiRx_Buf[1],
+                                     REFEREE_RXFRAME_LENGTH);
+    }
+    else if (huart == &huart7)
+    {
+        g_bsp_uart_comm_state.vt03_last_recover_tick_ms = now_ms;
+        g_bsp_uart_comm_state.vt03_recover_count++;
+        g_bsp_uart_comm_state.vt03_rx_online = 0U;
+        USART_RxDMA_MultiBuffer_Init(&huart7,
+                                     (uint32_t *)VT03_MultiRx_Buf[0],
+                                     (uint32_t *)VT03_MultiRx_Buf[1],
+                                     VT03_RX_BUF_NUM);
+    }
+    else if (huart == &huart5)
+    {
+        USART_RxDMA_MultiBuffer_Init(&huart5,
+                                     (uint32_t *)SBUS_MultiRx_Buf[0],
+                                     (uint32_t *)SBUS_MultiRx_Buf[1],
+                                     SBUS_RX_BUF_NUM);
+    }
+    else if (huart == &huart10)
+    {
+        USART_PID_AutoTune_ResetRxParser();
+        USART_RxDMA_MultiBuffer_Init(&huart10,
+                                     (uint32_t *)PID_AutoTune_MultiRx_Buf[0],
+                                     (uint32_t *)PID_AutoTune_MultiRx_Buf[1],
+                                     PID_AUTOTUNE_RX_DMA_BUF_LEN);
+    }
+}
+
 /**
   * @brief  Init the multi_buffer DMA Transfer with interrupt enabled.
   * @param  huart       pointer to a UART_HandleTypeDef structure that contains
@@ -504,33 +634,45 @@ void BSP_USART_Init(void){
   * @retval none
   */
 static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *huart, uint32_t *DstAddress, uint32_t *SecondMemAddress, uint32_t DataLength){
+ DMA_Stream_TypeDef *stream;
+
+ if ((huart == NULL) || (huart->hdmarx == NULL))
+ {
+     return;
+ }
+
+ stream = (DMA_Stream_TypeDef *)huart->hdmarx->Instance;
 
  huart->ReceptionType = HAL_UART_RECEPTION_TOIDLE;
 
  huart->RxXferSize    = DataLength;
 
+ USART_RxDMA_ClearFlags(huart);
  SET_BIT(huart->Instance->CR3,USART_CR3_DMAR);
 
  __HAL_UART_ENABLE_IT(huart, UART_IT_IDLE); 
-		
-  do{
-      __HAL_DMA_DISABLE(huart->hdmarx);
-  }while(((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN);
+
+ if (USART_RxDMA_DisableAndWait(huart) == 0U)
+ {
+     return;
+ }
 
   /* Configure the source memory Buffer address  */
-  ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->PAR = (uint32_t)&huart->Instance->RDR;
+  stream->PAR = (uint32_t)&huart->Instance->RDR;
 
   /* Configure the destination memory Buffer address */
-  ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->M0AR = (uint32_t)DstAddress;
+  stream->M0AR = (uint32_t)DstAddress;
 
   /* Configure DMA Stream destination address */
-  ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->M1AR = (uint32_t)SecondMemAddress;
+  stream->M1AR = (uint32_t)SecondMemAddress;
 
   /* Configure the length of data to be transferred from source to destination */
-  ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->NDTR = DataLength;
+  stream->NDTR = DataLength;
+
+  CLEAR_BIT(stream->CR, DMA_SxCR_CT);
 
   /* Enable double memory buffer */
-  SET_BIT(((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR, DMA_SxCR_DBM);
+  SET_BIT(stream->CR, DMA_SxCR_DBM);
 
   /* Enable DMA */
   __HAL_DMA_ENABLE(huart->hdmarx);	
@@ -553,8 +695,11 @@ static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 			if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
 			{
 					/* Disable DMA */
-					__HAL_DMA_DISABLE(huart->hdmarx);
-                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+                    if (USART_RxDMA_DisableAndWait(huart) == 0U)
+                    {
+                        USART_RxDMA_Recover(huart);
+                        return;
+                    }
 					
 					/* Switch Memory 0 to Memory 1*/
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
@@ -577,8 +722,11 @@ static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 			/* Current memory buffer used is Memory 1 */
 			else{
 					/* Disable DMA */
-					__HAL_DMA_DISABLE(huart->hdmarx);
-                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+                    if (USART_RxDMA_DisableAndWait(huart) == 0U)
+                    {
+                        USART_RxDMA_Recover(huart);
+                        return;
+                    }
 				 
 				  /* Switch Memory 1 to Memory 0*/
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
@@ -605,15 +753,18 @@ static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
   if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
 	{
           rx_buf = Referee_System_Info_MultiRx_Buf[1];
-					__HAL_DMA_DISABLE(huart->hdmarx);
-                    while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+                    if (USART_RxDMA_DisableAndWait(huart) == 0U)
+                    {
+                        USART_RxDMA_Recover(huart);
+                        return;
+                    }
 
 					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
 
 			  if(Size > 0U){
 
 						SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 160);
-
+                        USART_RxLink_Update(huart);
 						Referee_System_Frame_Update(rx_buf, Size);
       }
       __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH);
@@ -621,15 +772,18 @@ static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
 	else
 	{
         rx_buf = Referee_System_Info_MultiRx_Buf[0];
-				__HAL_DMA_DISABLE(huart->hdmarx);
-                while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+                if (USART_RxDMA_DisableAndWait(huart) == 0U)
+                {
+                    USART_RxDMA_Recover(huart);
+                    return;
+                }
 
 				((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
 
 	    if(Size > 0U){
 
 						SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 160);
-
+                        USART_RxLink_Update(huart);
 						Referee_System_Frame_Update(rx_buf, Size);
       }
       __HAL_DMA_SET_COUNTER(huart->hdmarx,REFEREE_RXFRAME_LENGTH);
@@ -647,8 +801,11 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
     if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
     {
         rx_buf = VT03_MultiRx_Buf[1];
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+        if (USART_RxDMA_DisableAndWait(huart) == 0U)
+        {
+            USART_RxDMA_Recover(huart);
+            return;
+        }
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
         __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM);
 
@@ -656,6 +813,7 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
         {
             SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 32); 
             VT03_Parse(rx_buf);
+            USART_RxLink_Update(huart);
         }
         __HAL_DMA_ENABLE(huart->hdmarx);
     }
@@ -663,8 +821,11 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
     else
     {
         rx_buf = VT03_MultiRx_Buf[0];
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+        if (USART_RxDMA_DisableAndWait(huart) == 0U)
+        {
+            USART_RxDMA_Recover(huart);
+            return;
+        }
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
         __HAL_DMA_SET_COUNTER(huart->hdmarx, VT03_RX_BUF_NUM);
 
@@ -672,6 +833,7 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
         {
             SCB_InvalidateDCache_by_Addr((uint32_t *)rx_buf, 32);
             VT03_Parse(rx_buf);
+            USART_RxLink_Update(huart);
         }
         __HAL_DMA_ENABLE(huart->hdmarx);
     }
@@ -688,8 +850,11 @@ static void USER_UART7_RxHandler(UART_HandleTypeDef *huart, uint16_t Size)
 static void USER_USART10_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
     if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
     {
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+        if (USART_RxDMA_DisableAndWait(huart) == 0U)
+        {
+            USART_RxDMA_Recover(huart);
+            return;
+        }
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
         __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN);
 
@@ -702,8 +867,11 @@ static void USER_USART10_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
     }
     else
     {
-        __HAL_DMA_DISABLE(huart->hdmarx);
-        while((((DMA_Stream_TypeDef   *)huart->hdmarx->Instance)->CR & DMA_SxCR_EN) != RESET);
+        if (USART_RxDMA_DisableAndWait(huart) == 0U)
+        {
+            USART_RxDMA_Recover(huart);
+            return;
+        }
         ((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
         __HAL_DMA_SET_COUNTER(huart->hdmarx, PID_AUTOTUNE_RX_DMA_BUF_LEN);
 
@@ -782,6 +950,46 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,uint16_t Size)
 	
   /* Enable DMA */
   __HAL_DMA_ENABLE(huart->hdmarx);
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    USART_RxDMA_Recover(huart);
+}
+
+void BSP_UART_CommMonitor(void)
+{
+    uint32_t now_ms = HAL_GetTick();
+
+    if ((now_ms - g_bsp_uart_comm_state.referee_last_rx_tick_ms) >= REFEREE_UART_RX_TIMEOUT_MS)
+    {
+        g_bsp_uart_comm_state.referee_rx_online = 0U;
+        if ((now_ms - g_bsp_uart_comm_state.referee_last_recover_tick_ms) >= UART_RECOVER_MIN_INTERVAL_MS)
+        {
+            USART_RxDMA_Recover(&huart1);
+        }
+    }
+
+    if ((now_ms - g_bsp_uart_comm_state.vt03_last_rx_tick_ms) >= VT03_UART_RX_TIMEOUT_MS)
+    {
+        g_bsp_uart_comm_state.vt03_rx_online = 0U;
+        if ((now_ms - g_bsp_uart_comm_state.vt03_last_recover_tick_ms) >= UART_RECOVER_MIN_INTERVAL_MS)
+        {
+            USART_RxDMA_Recover(&huart7);
+        }
+    }
+}
+
+uint8_t BSP_UART_TakeRefereeRecoveredEvent(void)
+{
+    uint8_t event_flag = g_referee_recovered_event;
+    g_referee_recovered_event = 0U;
+    return event_flag;
+}
+
+const BSP_UART_Comm_State_t *BSP_UART_GetCommState(void)
+{
+    return &g_bsp_uart_comm_state;
 }
 
 

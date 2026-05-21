@@ -18,6 +18,7 @@
 #include "Control_Task.h"
 #include "Remote_Control_COD.h"
 #include "bsp_gpio.h"
+#include "bsp_uart.h"
 #include "VT03.h"
 
 
@@ -45,6 +46,7 @@ void Detect_Task(void const * argument)
 
     Remote_Message_Moniter(&remote_ctrl); 
 		VT03_Monitor();
+        BSP_UART_CommMonitor();
 
     osDelay(1);
   }

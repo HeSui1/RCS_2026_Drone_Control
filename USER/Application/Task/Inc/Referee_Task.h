@@ -50,6 +50,11 @@ void MyUIInit(void);
  */
 void UITask(void);
 
+/**
+ * @brief 请求在 Referee_Task 中执行一次 UI 强制重建
+ */
+void Referee_UI_RequestRefresh(void);
+
 
 
 #endif //COD_H7_TEMPLATE_REFEREE_H在·

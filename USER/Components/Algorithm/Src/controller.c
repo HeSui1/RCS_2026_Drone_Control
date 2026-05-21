@@ -141,6 +141,8 @@ void PIDInit(PIDInstance *pid, PID_Init_Config_s *config)
     pid->Improve = config->Improve;
     pid->CoefA = config->CoefA;
     pid->CoefB = config->CoefB;
+    pid->Output_LPF_RC = config->Output_LPF_RC;
+    pid->Derivative_LPF_RC = config->Derivative_LPF_RC;
     // set rest of memory to 0
     DWT_GetDeltaT(&pid->DWT_CNT);
 	

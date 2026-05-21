@@ -590,6 +590,11 @@
               <FileType>1</FileType>
               <FilePath>..\USER\Components\Message\referee_UI.c</FilePath>
             </File>
+            <File>
+              <FileName>judgement_ui_compat.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\USER\Components\Message\judgement_ui_compat.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

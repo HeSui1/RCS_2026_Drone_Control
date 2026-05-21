@@ -4,7 +4,7 @@
 #include "main.h"
 
 /* 定义灯条上灯珠的数量，以后如果你接了 10 颗灯，把这里改成 10 即可 */
-#define WS2812B_NUM_LEDS  2 
+#define WS2812B_NUM_LEDS  26 
 // 亮度范围从 0 (全灭) 到 255 (最亮)
 void WS2812B_SetBrightness(uint8_t brightness);
 

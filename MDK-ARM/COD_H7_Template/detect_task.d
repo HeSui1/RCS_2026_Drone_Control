@@ -53,4 +53,5 @@ cod_h7_template/detect_task.o: ..\USER\Application\Task\Src\Detect_Task.c \
   ..\Drivers\STM32H7xx_HAL_Driver\Inc\stm32h7xx_hal_pcd.h \
   ..\Drivers\STM32H7xx_HAL_Driver\Inc\stm32h7xx_ll_usb.h \
   ..\Drivers\STM32H7xx_HAL_Driver\Inc\stm32h7xx_hal_pcd_ex.h \
-  ..\USER\BSP\Inc\bsp_gpio.h ..\USER\Components\Device\Inc\VT03.h
+  ..\USER\BSP\Inc\bsp_gpio.h ..\USER\BSP\Inc\bsp_uart.h \
+  ..\USER\Components\Device\Inc\VT03.h

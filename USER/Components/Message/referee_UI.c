@@ -419,6 +419,7 @@ void UIGraphRefreshBatch(referee_id_t *_id, Graph_Data_t *graphs, uint8_t cnt)
 					uint32_t Graph_Size, uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, char *fmt, ...)
 	{
 		int i;
+		memset(graph, 0, sizeof(String_Data_t));
 		for (i = 0; i < 3 && graphname[i] != '\0'; i++)
 		{
 			graph->Graph_Control.graphic_name[2 - i] = graphname[i];
@@ -439,7 +440,7 @@ void UIGraphRefreshBatch(referee_id_t *_id, Graph_Data_t *graphs, uint8_t cnt)
 
 		va_list ap;
 		va_start(ap, fmt);
-		vsprintf((char *)graph->show_Data, fmt, ap); // 使用参数列表进行格式化并输出到字符串
+		vsnprintf((char *)graph->show_Data, sizeof(graph->show_Data), fmt, ap); // 使用参数列表进行格式化并输出到字符串
 		va_end(ap);
 		graph->Graph_Control.end_angle = strlen((const char *)graph->show_Data);
 	}
@@ -455,29 +456,40 @@ void UIGraphRefresh(referee_id_t *_id, Graph_Data_t *graph)
 	/************************************************UI推送字符（使更改生效）*********************************/
 	void UICharRefresh(referee_id_t *_id, String_Data_t string_Data)
 	{
-		static UI_CharReFresh_t UI_CharReFresh_data;
+		uint16_t data_len;
+		uint16_t frame_len;
+		static uint8_t buffer[200];
 
-		uint8_t temp_datalength = Interactive_Data_LEN_Head + UI_Operate_LEN_DrawChar; // 计算交互数据长度
+		if (_id == NULL)
+		{
+			return;
+		}
 
-		UI_CharReFresh_data.FrameHeader.SOF = REFEREE_SOF;
-		UI_CharReFresh_data.FrameHeader.DataLength = temp_datalength;
-		UI_CharReFresh_data.FrameHeader.Seq = UI_Seq;
-		UI_CharReFresh_data.FrameHeader.CRC8 = Get_CRC8_Check_Sum((uint8_t *)&UI_CharReFresh_data, LEN_CRC8, 0xFF);
+		data_len = (uint16_t)(Interactive_Data_LEN_Head + UI_Operate_LEN_DrawChar);
+		frame_len = (uint16_t)(LEN_HEADER + LEN_CMDID + data_len + LEN_TAIL);
+		memset(buffer, 0, sizeof(buffer));
 
-		UI_CharReFresh_data.CmdID = ID_student_interactive;
+		buffer[0] = REFEREE_SOF;
+		buffer[1] = (uint8_t)(data_len & 0xFFU);
+		buffer[2] = (uint8_t)((data_len >> 8) & 0xFFU);
+		buffer[3] = UI_Seq;
+		buffer[4] = Get_CRC8_Check_Sum(buffer, LEN_CRC8, 0xFF);
 
-		UI_CharReFresh_data.datahead.data_cmd_id = UI_Data_ID_DrawChar;
+		buffer[5] = (uint8_t)(ID_student_interactive & 0xFFU);
+		buffer[6] = (uint8_t)((ID_student_interactive >> 8) & 0xFFU);
+		buffer[7] = (uint8_t)(UI_Data_ID_DrawChar & 0xFFU);
+		buffer[8] = (uint8_t)((UI_Data_ID_DrawChar >> 8) & 0xFFU);
+		buffer[9] = (uint8_t)(_id->Robot_ID & 0xFFU);
+		buffer[10] = (uint8_t)((_id->Robot_ID >> 8) & 0xFFU);
+		buffer[11] = (uint8_t)(_id->Cilent_ID & 0xFFU);
+		buffer[12] = (uint8_t)((_id->Cilent_ID >> 8) & 0xFFU);
 
-		UI_CharReFresh_data.datahead.receiver_ID = _id->Cilent_ID;
-		UI_CharReFresh_data.datahead.sender_ID = _id->Robot_ID;
+		UI_PackGraphData15(&string_Data.Graph_Control, &buffer[13U]);
+		memcpy(&buffer[13U + UI_Operate_LEN_PerDraw], string_Data.show_Data, sizeof(string_Data.show_Data));
 
-		UI_CharReFresh_data.String_Data = string_Data;
-
-		UI_CharReFresh_data.frametail = Get_CRC16_Check_Sum((uint8_t *)&UI_CharReFresh_data, LEN_HEADER + LEN_CMDID + temp_datalength, 0xFFFF);
-
-		RefereeSend((uint8_t *)&UI_CharReFresh_data, LEN_HEADER + LEN_CMDID + temp_datalength + LEN_TAIL); // 发送
-
-		UI_Seq++; // 包序号+1
+		Append_CRC16_Check_Sum(buffer, frame_len);
+		RefereeSend(buffer, frame_len);
+		UI_Seq++;
 	}
 
 void UISentryCommandSend(referee_id_t *_id, uint32_t command_value)

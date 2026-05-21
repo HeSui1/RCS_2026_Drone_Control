@@ -136,10 +136,6 @@ void INS_Task(void const * argument)
 
     memcpy(INS_Info.Angle,Quaternion_Info.EulerAngle,sizeof(INS_Info.Angle));
 
-		INS_Output.PitchRad = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_PITCH];
-		INS_Output.YawRad   = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_YAW];
-		INS_Output.RollRad  = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_ROLL];
-
 		/* Update the Euler angle in degrees. */
     INS_Info.Pitch_Angle = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_PITCH]*57.295779513f;
     INS_Info.Yaw_Angle   = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_YAW]   *57.295779513f;
@@ -148,6 +144,9 @@ void INS_Task(void const * argument)
   	INS_Output.Pitch = INS_Info.Pitch_Angle;
   	INS_Output.Yaw   = INS_Info.Yaw_Angle;
   	INS_Output.Roll  = INS_Info.Roll_Angle;
+		INS_Output.PitchRad = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_PITCH];
+		INS_Output.YawRad   = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_YAW];
+		INS_Output.RollRad  = Quaternion_Info.EulerAngle[IMU_ANGLE_INDEX_ROLL];
 
 		/* Update the yaw total angle */
 		if(INS_Info.Yaw_Angle - INS_Info.Last_Yaw_Angle < -180.f)
@@ -163,7 +162,7 @@ void INS_Task(void const * argument)
 		INS_Info.Yaw_TolAngle = INS_Info.Yaw_Angle + INS_Info.YawRoundCount*360.f;
 
   		INS_Output.YawTotalAngle = INS_Info.Yaw_TolAngle;
-		INS_Output.YawTotalAngleRad = INS_Output.YawRad + INS_Info.YawRoundCount * 6.283185307f;
+		INS_Output.YawTotalAngleRad = INS_Output.YawRad + (float)INS_Info.YawRoundCount * 2.0f * PI;
 
     /* Update the INS gyro in degrees */
     INS_Info.Pitch_Gyro = INS_Info.Gyro[IMU_GYRO_INDEX_PITCH]*RadiansToDegrees;

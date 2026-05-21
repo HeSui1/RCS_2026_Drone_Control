@@ -77,20 +77,21 @@ typedef struct
 }DM_Motor_Data_Typedef;
 
 /**
- * @brief ×¨ÓÃÓÚ´ïÃîµç»úµÄ³õÊ¼»¯½á¹¹Ìå
+ * @brief ×¨ï¿½ï¿½ï¿½Ú´ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ä³ï¿½Ê¼ï¿½ï¿½ï¿½á¹¹ï¿½ï¿½
  */
 typedef struct
 {
-    Motor_Type_e motor_type;                       // µç»úÐÍºÅ (À´×Ô motor_def.h)
-    DM_Motor_Control_Mode_Type_e control_mode;     // ¿ØÖÆÄ£Ê½
-    DM_Motor_Param_Range_Typedef param_limits;     // Ó²¼þ²ÎÊý¼«ÏÞ
-    CAN_Init_Config_s can_init_config;             // µ×²ã CAN ÅäÖÃ
+    Motor_Type_e motor_type;                       // ï¿½ï¿½ï¿½ï¿½Íºï¿½ (ï¿½ï¿½ï¿½ï¿½ motor_def.h)
+    DM_Motor_Control_Mode_Type_e control_mode;     // ï¿½ï¿½ï¿½ï¿½Ä£Ê½
+    DM_Motor_Param_Range_Typedef param_limits;     // Ó²ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
+    CAN_Init_Config_s can_init_config;             // ï¿½×²ï¿½ CAN ï¿½ï¿½ï¿½ï¿½
 	
-		// ======== ¡¾ÐÂÔö¡¿´®¼¶ PID ÅäÖÃÓë·´À¡À´Ô´ ========
-    PID_Init_Config_s angle_pid_config; // ½Ç¶È»·ÅäÖÃ
-    PID_Init_Config_s speed_pid_config; // ËÙ¶È»·ÅäÖÃ
-    float *angle_feedback_ptr;          // Ö¸ÏòÍâ²¿½Ç¶ÈÊý¾ÝµÄÖ¸Õë (Èç IMU Pitch)
-    float *speed_feedback_ptr;          // Ö¸ÏòÍâ²¿½ÇËÙ¶ÈÊý¾ÝµÄÖ¸Õë (Èç IMU Gyro)
+		// ======== ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ PID ï¿½ï¿½ï¿½ï¿½ï¿½ë·´ï¿½ï¿½ï¿½ï¿½Ô´ ========
+    PID_Init_Config_s angle_pid_config; // ï¿½Ç¶È»ï¿½ï¿½ï¿½ï¿½ï¿½
+    PID_Init_Config_s speed_pid_config; // ï¿½Ù¶È»ï¿½ï¿½ï¿½ï¿½ï¿½
+    float *angle_feedback_ptr;          // Ö¸ï¿½ï¿½ï¿½â²¿ï¿½Ç¶ï¿½ï¿½ï¿½ï¿½Ýµï¿½Ö¸ï¿½ï¿½ (ï¿½ï¿½ IMU Pitch)
+    float *speed_feedback_ptr;          // Ö¸ï¿½ï¿½ï¿½â²¿ï¿½ï¿½ï¿½Ù¶ï¿½ï¿½ï¿½ï¿½Ýµï¿½Ö¸ï¿½ï¿½ (ï¿½ï¿½ IMU Gyro)
+    float speed_feedback_lpf_alpha;     // ï¿½Ù¶È·ï¿½ï¿½ï¿½ï¿½ï¿½Ò»ï¿½×µï¿½Í¨, 0 ï¿½ï¿½ï¿½ï¿½
     // ==================================================
 	
 } DM_Motor_Init_Config_s;
@@ -107,6 +108,8 @@ typedef struct
 	float KD;
 	float Torque;
 	float Angle;
+  float VelocityFeedforward;
+  float TorqueFeedforward;
 }DM_Motor_Control_Info_Typedef;
 
 
@@ -124,24 +127,24 @@ typedef struct
 	CANInstance *motor_can_instance;
 	DM_Motor_Control_Info_Typedef Control_Info;
 	
-	// ======== ¡¾ÐÂÔö¡¿ÔËÐÐÊ±µÄ PID ÊµÀýÓë·´À¡Ö¸Õë ========
-	PIDInstance angle_PID;     // ½Ç¶È»·ÊµÀý
-	PIDInstance speed_PID;     // ËÙ¶È»·ÊµÀý
-	float *angle_feedback_ptr; // °ó¶¨µÄ½Ç¶È·´À¡Ô´
-	float *speed_feedback_ptr; // °ó¶¨µÄ½ÇËÙ¶È·´À¡Ô´
+	// ======== ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê±ï¿½ï¿½ PID Êµï¿½ï¿½ï¿½ë·´ï¿½ï¿½Ö¸ï¿½ï¿½ ========
+	PIDInstance angle_PID;     // ï¿½Ç¶È»ï¿½Êµï¿½ï¿½
+	PIDInstance speed_PID;     // ï¿½Ù¶È»ï¿½Êµï¿½ï¿½
+	float *angle_feedback_ptr; // ï¿½ó¶¨µÄ½Ç¶È·ï¿½ï¿½ï¿½Ô´
+	float *speed_feedback_ptr; // ï¿½ó¶¨µÄ½ï¿½ï¿½Ù¶È·ï¿½ï¿½ï¿½Ô´
+    float SpeedFeedbackLPFAlpha;
+    float FilteredSpeedFeedback;
 	// =====================================================
 
 
 }DM_Motor_Info_Typedef;
 
 
-extern float filtered_gyro;
-
-
 /* Externs ------------------------------------------------------------------*/
 
 extern void DM_Motor_MIT_Calc(DM_Motor_Info_Typedef *motor, float target_angle);
 extern void DM_Motor_Set_Target_Angle(DM_Motor_Info_Typedef *motor, float target_angle);
+extern void DM_Motor_Set_Target_Feedforward(DM_Motor_Info_Typedef *motor, float target_velocity_deg, float target_torque);
 
 extern DM_Motor_Info_Typedef* DM_Motor_Init(DM_Motor_Init_Config_s *config);
 

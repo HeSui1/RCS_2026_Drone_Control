@@ -35,6 +35,7 @@
 "cod_h7_template\rls.o"
 "cod_h7_template\message_center.o"
 "cod_h7_template\referee_ui.o"
+"cod_h7_template\judgement_ui_compat.o"
 "cod_h7_template\startup_stm32h723xx.o"
 "cod_h7_template\main.o"
 "cod_h7_template\gpio.o"

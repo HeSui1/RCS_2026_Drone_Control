@@ -89,6 +89,8 @@ DM_Motor_Info_Typedef* DM_Motor_Init(DM_Motor_Init_Config_s *config)
 // 【修复新增】将外部传入的反馈指针绑定到电机实例上
     instance->angle_feedback_ptr = config->angle_feedback_ptr;
     instance->speed_feedback_ptr = config->speed_feedback_ptr;
+    instance->SpeedFeedbackLPFAlpha = config->speed_feedback_lpf_alpha;
+    instance->FilteredSpeedFeedback = 0.0f;
     
     // 【修复新增】调用 controller.c 的接口，初始化两个环的 PID 实例
     PIDInit(&instance->angle_PID, &config->angle_pid_config);
@@ -256,8 +258,6 @@ void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, floa
     CANTransmit(instance, 1);
 }
 
-float filtered_gyro = 0.0f;
-
 ///**
 // * @brief  达妙电机 MIT 模式串级 PID 闭环计算
 // * @note   调用前请确保已正确绑定外部反馈指针(如 IMU)
@@ -299,17 +299,27 @@ void DM_Motor_MIT_Calc(DM_Motor_Info_Typedef *motor, float target_angle)
     if (motor == NULL || motor->Control_Mode != MIT) return;
     if (motor->angle_feedback_ptr == NULL || motor->speed_feedback_ptr == NULL) return;
 
+    float speed_feedback = *motor->speed_feedback_ptr;
+
+    if (motor->SpeedFeedbackLPFAlpha > 0.0f && motor->SpeedFeedbackLPFAlpha < 1.0f)
+    {
+        motor->FilteredSpeedFeedback =
+            motor->SpeedFeedbackLPFAlpha * speed_feedback +
+            (1.0f - motor->SpeedFeedbackLPFAlpha) * motor->FilteredSpeedFeedback;
+        speed_feedback = motor->FilteredSpeedFeedback;
+    }
+
     // ====================================================
     // 1. MCU 角度环：算出期望速度 (deg/s)
     // ====================================================
     float target_speed_deg = PIDCalculate(&motor->angle_PID, *(motor->angle_feedback_ptr), target_angle);
+    target_speed_deg += motor->Control_Info.VelocityFeedforward;
 
     // ====================================================
     // 2. MCU 速度环：算出期望力矩 (Nm) - 负责推平弹簧阻力
     // ====================================================
-    float alpha = 0.03f; 
-    filtered_gyro = alpha * (*motor->speed_feedback_ptr) + (1.0f - alpha) * filtered_gyro;
-    float target_torque = PIDCalculate(&motor->speed_PID, *motor->speed_feedback_ptr, target_speed_deg);
+    float target_torque = PIDCalculate(&motor->speed_PID, speed_feedback, target_speed_deg);
+    target_torque += motor->Control_Info.TorqueFeedforward;
     
     float final_torque = -target_torque; // 保持你之前的力矩方向符号不变
     
@@ -346,6 +356,13 @@ void DM_Motor_Set_Target_Angle(DM_Motor_Info_Typedef *motor, float target_angle)
     if (motor != NULL) {
         motor->Control_Info.Angle = target_angle; 
     }
+}
+
+void DM_Motor_Set_Target_Feedforward(DM_Motor_Info_Typedef *motor, float target_velocity_deg, float target_torque)
+{
+    if (motor == NULL) return;
+    motor->Control_Info.VelocityFeedforward = target_velocity_deg;
+    motor->Control_Info.TorqueFeedforward = target_torque;
 }
 
 void DM_Motor_Set_MIT_Target(DM_Motor_Info_Typedef *motor, float pos, float vel, float kp, float kd, float torq)
