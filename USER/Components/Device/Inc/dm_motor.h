@@ -9,7 +9,7 @@
 
 
 /* Includes ------------------------------------------------------------------*/
-#include "config.h"
+#include <stdbool.h> /* 设备实例类型不依赖机器人参数头。 */
 #include "stm32h723xx.h"
 #include "bsp_can.h"
 #include "motor_def.h"

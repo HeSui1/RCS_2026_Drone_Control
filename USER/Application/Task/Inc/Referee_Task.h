@@ -1,24 +1,24 @@
-//
-// Created by 29075 on 2026/5/2.
-//
+/**
+ * @file Referee_Task.h
+ * @brief 无人机裁判 UI 任务入口、重建请求与调试观察接口。
+ */
+#ifndef REFEREE_TASK_H
+#define REFEREE_TASK_H
 
-#ifndef COD_H7_TEMPLATE_REFEREE_H
-#define COD_H7_TEMPLATE_REFEREE_H
+#include <stdint.h>
 
-#include "Referee_System.h"
-#include "robot_def.h"
-
+/* 由应用任务与 BSP 填写的调试镜像，不参与裁判协议编码。 */
 typedef struct
 {
     uint8_t ui_tx_enabled;
-    uint8_t center_circle_added;
+    uint8_t aim_group_added;
     uint8_t last_graph_op;
     uint8_t ui_seq;
     uint8_t robot_color;
     uint8_t robot_id;
     uint16_t client_id;
     uint8_t receiver_robot_id;
-    uint32_t ui_send_count;
+    uint32_t ui_send_count; /* 本地更新动作次数，不是成功发送包数或客户端显示次数。 */
     uint32_t last_send_tick_ms;
     uint16_t circle_x;
     uint16_t circle_y;
@@ -28,33 +28,16 @@ typedef struct
     uint16_t last_tx_cmd_id;
     uint16_t last_tx_sub_cmd_id;
     uint16_t last_tx_len;
-    uint8_t last_tx_raw[32];
+    uint8_t last_tx_raw[32]; /* BSP 保存的最近发送帧前 32 字节，未必包含完整帧。 */
 } Referee_UI_Debug_t;
 
+/* 仅控制 UI 提交，不关闭裁判数据接收。 */
 extern uint8_t g_referee_ui_tx_enabled;
 extern Referee_UI_Debug_t g_referee_ui_debug;
 
-/**
- * @brief 初始化裁判系统交互任务(UI和多机通信)
- *
- */
-void UITaskInit(Referee_Interactive_info_t *UI_data);
+void Referee_Task(void const *argument);
 
-/**
- * @brief 在referee task之前调用，用于绘制静态UI
- */
-void MyUIInit(void);
-
-/**
- * @brief 裁判系统交互任务(UI刷新和多机通信)，需在 FreeRTOS 任务的 while(1) 中调用
- */
-void UITask(void);
-
-/**
- * @brief 请求在 Referee_Task 中执行一次 UI 强制重建
- */
+/* 请求任务重建界面，不在调用方直接执行阻塞发送。 */
 void Referee_UI_RequestRefresh(void);
 
-
-
-#endif //COD_H7_TEMPLATE_REFEREE_H在·
+#endif

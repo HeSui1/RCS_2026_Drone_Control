@@ -7,7 +7,7 @@ extern "C" {
 
 #include "stdint.h"
 #include "arm_math.h"
-#include "Config.h"
+#include <stdbool.h> /* 通用滤波器的类型，不从机器人配置间接取得。 */
 
 #ifndef user_malloc
 #ifdef _CMSIS_OS_H

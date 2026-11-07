@@ -7,10 +7,10 @@
 
 
 
-// 编译warning,提醒开发者修改机器人参数
+// 编译提示：板型在 robot_def.h，机械/控制参数在各模块，INS 映射在 INS_Task.h。
 #ifndef ROBOT_DEF_PARAM_WARNING
 #define ROBOT_DEF_PARAM_WARNING
-#pragma message "check if you have configured the parameters in robot_def.h, IF NOT, please refer to the comments AND DO IT, otherwise the robot will have FATAL ERRORS!!!"
+#pragma message "Check board role in robot_def.h and parameters in gimbal/shoot modules and INS_Task.h before flashing."
 #endif // !ROBOT_DEF_PARAM_WARNING
 
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)

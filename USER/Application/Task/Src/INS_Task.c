@@ -18,20 +18,36 @@
 #include "bmi088.h"
 #include "lpf.h"
 #include "pid.h"
-#include "config.h"
+#include "math_utils.h"
+#include <math.h>
+#include <string.h>
 #include "tim.h"
 #include "Quaternion.h"
 #include "bsp_pwm.h"
 #include "bsp_uart.h"
 
-/**
-  * @brief the structure that contains the information for the INS.
-  */
-INS_Info_Typedef INS_Info; 
+/* 内部解算/累计状态由 INS 私有维护，对外仅提供 attitude_t 输出接口。 */
+typedef struct
+{
+	float Pitch_Angle;
+	float Yaw_Angle;
+	float Yaw_TolAngle;
+	float Roll_Angle;
 
+	float Pitch_Gyro;
+	float Yaw_Gyro;
+	float Roll_Gyro;
 
-// 定义 F4 框架需要的对外实例
-attitude_t INS_Output;    // 外壳数据
+	float Angle[3];
+	float Gyro[3];
+	float Accel[3];
+
+	float Last_Yaw_Angle;
+	int16_t YawRoundCount;
+} INS_Info_Typedef;
+
+static INS_Info_Typedef INS_Info;
+static attitude_t INS_Output;
 
 /**
   * @brief the array that contains the data of LPF2p coefficients.
@@ -41,7 +57,7 @@ static float INS_LPF2p_Alpha[3]={1.929454039488895f, -0.93178349823448126f, 0.00
 /**
   * @brief the structure that contains the Information of accel LPF2p.
   */
-LowPassFilter2p_Info_TypeDef INS_AccelPF2p[3];  
+static LowPassFilter2p_Info_TypeDef INS_AccelPF2p[3];
 
 /**
   * @brief the Initialize data of state transition matrix.
@@ -71,7 +87,7 @@ static float TemCtrl_PID_Param[PID_PARAMETER_NUM]={1200,20,0,0,0,0,2000};
 /**
   * @brief the structure that contains the Information of Temperature Control PID.
   */
-PID_Info_TypeDef TempCtrl_PID;
+static PID_Info_TypeDef TempCtrl_PID;
 
 /**
  * @brief Initializes the INS_Task.
@@ -202,20 +218,8 @@ static void INS_Task_Init(void)
 	QuaternionEKF_Init(&Quaternion_Info,10.f, 0.001f, 1000000.f,QuaternionEKF_A_Data,QuaternionEKF_P_Data);
 }
 
-attitude_t *INS_Init(void)
+attitude_t *INS_GetOutput(void)
 {
-	//
-	// /* Initializes the Second order lowpass filter  */
-	// LowPassFilter2p_Init(&INS_AccelPF2p[0],INS_LPF2p_Alpha);
-	// LowPassFilter2p_Init(&INS_AccelPF2p[1],INS_LPF2p_Alpha);
-	// LowPassFilter2p_Init(&INS_AccelPF2p[2],INS_LPF2p_Alpha);
-	//
-	// /* Initializes the Temperature Control PID  */
-	// PID_Init(&TempCtrl_PID,PID_POSITION,TemCtrl_PID_Param);
-	//
-	// /* Initializes the Quaternion EKF */
-	// QuaternionEKF_Init(&Quaternion_Info,10.f, 0.001f, 1000000.f,QuaternionEKF_A_Data,QuaternionEKF_P_Data);
-
 	return &INS_Output;
 }
 
@@ -227,11 +231,20 @@ attitude_t *INS_Init(void)
   */
 static void BMI088_Temp_Control(float Temp)
 {
-	PID_Calculate(&TempCtrl_PID,40.f,Temp);
-	
-	VAL_LIMIT(TempCtrl_PID.Output,-TempCtrl_PID.Param.LimitOutput,TempCtrl_PID.Param.LimitOutput);
+	/* 无效温度不参与 PID，避免污染历史状态；加热器只接受非负有限 PWM。 */
+	if (!isfinite(Temp))
+	{
+		Heat_Power_Control(0U);
+		return;
+	}
 
-	Heat_Power_Control((uint16_t)(TempCtrl_PID.Output));
+	float heat_output = PID_Calculate(&TempCtrl_PID,40.f,Temp);
+	if (!isfinite(heat_output))
+	{
+		heat_output = 0.0f;
+	}
+	VAL_LIMIT(heat_output,0.0f,TempCtrl_PID.Param.LimitOutput);
+	Heat_Power_Control((uint16_t)heat_output);
 }
 //------------------------------------------------------------------------------
 

@@ -2,7 +2,8 @@
 /**
   ******************************************************************************
   * @file           : Referee_System.h
-  * @brief          : The header file of Referee_System.c
+  * @brief          : 裁判接收接口、命令码、身份常量与接收结果类型。
+  * @note           : 协议升级必须同步核对 Referee_System.c 的载荷长度和字段偏移。
   * @author         : GrassFan Wang
   * @date           : 2025/01/22
   * @version        : v1.0
@@ -19,21 +20,21 @@
 /* Includes ------------------------------------------------------------------*/
 #include "stdint.h"
 #include "stdbool.h"
-#include "robot_def.h"
 /* Exported defines ----------------------------------------------------------*/
 
+/* DMA 单次接收计数与实际缓冲容量不是同一概念；修改时同步检查 BSP 的缓存维护。 */
 #define REFEREE_RXFRAME_LENGTH  136
 #define REFEREE_RXBUF_MAX_LEN   160U
 
 /**
- * @brief Referee Communication protocol format
+ * @brief 接收帧长度定义；共享协议头中的 LEN_HEADER/LEN_CMDID/LEN_TAIL 须保持一致。
  */
 #define FrameHeader_Length    5U   /*!< the length of frame header */
 #define CMDID_Length          2U   /*!< the length of CMD ID */
 #define CRC16_Length          2U   /*!< the length of CRC ID */
 
 /**
- * @brief Cmd id
+ * @brief 接收命令码；定义宏只控制相关编译分支，不保证已实现对应解析。
  */
 #define GAME_STATUS_ID                    0x0001U  /*!< game status data */
 #define GAME_RESULT_ID                    0x0002U  /*!< game result data */
@@ -74,7 +75,9 @@
 #define RADAR_WIRELESS_EVENT_ID           0x0A05U
 #define RADAR_WIRELESS_BUFF_ID            0x0A06U
 /**
- * @brief Robot id
+ * @brief 历史机器人身份常量；赛季角色变化时先核对官方编号再更新业务映射。
+ * @note 蓝方 ROBOT_BLUE_* 使用历史十六进制写法，不能当作 101~109 的十进制编号。
+ *       当前 UI 映射使用 Referee_Task 内的十进制分支，不能直接替换为这些旧宏。
  */
 
 /* 机器人阵营颜色宏定义 */
@@ -106,7 +109,7 @@
 #define ROBOT_BLUE_BASE_INFANTEY_ID       0x0111U
 
 /**
- * @brief client id
+ * @brief UI 客户端地址，和机器人身份不是同一命名空间；由应用层选择发送目标。
  */
 #define CLIENT_RED_HERO_ID                0x0101U
 #define CLIENT_RED_ENGINEER_ID            0x0102U
@@ -123,11 +126,11 @@
 #define CLIENT_BLUE_AERIAL_INFANTEY_ID    0x016AU
 
 /* Exported types ------------------------------------------------------------*/
-/* cancel byte alignment */
+/* 以下协议类型按字节紧凑排列，字段变动可能改变结构大小及后续字段偏移。 */
 #pragma  pack(1)
 
 /**
- * @brief typedef structure that contains the information of frame header
+ * @brief 裁判帧头定义；接收组件直接按偏移解析，发送端帧头定义位于 referee_protocol.h。
  */
 typedef struct
 {
@@ -173,7 +176,7 @@ typedef struct
 }game_result_t;
 
 /**
- * @brief typedef structure that contains the information of robot HP data, id: 0x0003U
+ * @brief 队伍血量数据，命令 0x0003；角色合并时按新协议调整字段顺序与解析偏移。
  */
 typedef struct
 {
@@ -258,7 +261,7 @@ typedef  struct
 
 
 /**
- * @brief typedef structure that contains the information of robot status, id: 0x0201U
+ * @brief 本机器人状态，命令 0x0201；robot_id 是裁判原始身份，不是客户端地址。
  */
 typedef struct
 {
@@ -541,18 +544,18 @@ typedef struct
 typedef struct
 {
   uint8_t Robot_Color;        // 机器人颜色 (Robot_Red 或 Robot_Blue)
-  uint16_t Robot_ID;          // 本机器人ID (例如: ROBOT_RED_3_INFANTEY_ID)
+  uint16_t Robot_ID;          // 本机器人身份，使用裁判上报的实际数值。
   uint16_t Cilent_ID;         // 本机器人对应的客户端ID (用于发UI)
   uint16_t Receiver_Robot_ID; // 机器人车间通信时接收者的ID
 } referee_id_t;
 
 /**
- * @brief typedef structure that contains the information of Referee
+ * @brief 接收结果与应用寻址状态；协议字段解析和客户端映射分别由组件、任务更新。
  */
 typedef struct
 {
-  uint8_t Index;
-  uint16_t DataLength;
+  uint8_t Index;       /* 当前接收块内的解析偏移，不属于线上协议字段。 */
+  uint16_t DataLength; /* 当前完整帧长度，包含帧头、命令码和尾 CRC16。 */
 
   referee_id_t referee_id;
 
@@ -662,63 +665,26 @@ typedef struct
     robot_custom_data_t custom_client_to_robot_data;
 #endif
 
-  /* === 用于指示裁判系统底层是否已经就绪 === */
+  /* 兼容的应用初始化元数据，不表示串口在线或裁判帧有效。 */
   uint8_t init_flag;
 }Referee_System_Info_TypeDef;
 
-// 模式是否切换标志位，0为未切换，1为切换，static定义默认为0
-typedef struct
-{
-  uint32_t chassis_flag : 1;
-  uint32_t gimbal_flag : 1;
-  uint32_t shoot_flag : 1;
-  uint32_t lid_flag : 1;
-  uint32_t friction_flag : 1;
-  uint32_t Power_flag : 1;
-} Referee_Interactive_Flag_t;
-
-
-// 此结构体包含UI绘制与机器人车间通信的需要的其他非裁判系统数据
-typedef struct
-{
-  Referee_Interactive_Flag_t Referee_Interactive_Flag;
-  // 为UI绘制以及交互数据所用
-  chassis_mode_e chassis_mode;			 // 底盘模式
-  gimbal_mode_e gimbal_mode;				 // 云台模式
-  shoot_mode_e shoot_mode;				 // 发射模式设置
-  friction_mode_e friction_mode;			 // 摩擦轮关闭
-  lid_mode_e lid_mode;					 // 弹舱盖打开
-  Chassis_Power_Data_s Chassis_Power_Data; // 功率控制
-
-  // 上一次的模式，用于flag判断
-  chassis_mode_e chassis_last_mode;
-  gimbal_mode_e gimbal_last_mode;
-  shoot_mode_e shoot_last_mode;
-  friction_mode_e friction_last_mode;
-  lid_mode_e lid_last_mode;
-  Chassis_Power_Data_s Chassis_last_Power_Data;
-
-} Referee_Interactive_info_t;
-
-
-
-/* restore byte alignment */
+/* 恢复默认对齐，避免影响包含本头文件的应用类型。 */
 #pragma  pack()
 
 /* Exported variables ---------------------------------------------------------*/
 /**
- * @brief Referee_RxDMA MultiBuffer
+ * @brief AXI SRAM 中的 DMA 双缓冲，32 字节对齐；与 BSP 缓存维护长度配套。
  */
-//extern uint8_t Referee_System_Info_MultiRx_Buf[2][REFEREE_RXFRAME_LENGTH];
 extern __attribute__((section (".AXI_SRAM"), aligned(32))) uint8_t Referee_System_Info_MultiRx_Buf[2][160];
 
 /**
- * @brief Referee structure variable
+ * @brief 裁判接收结果的唯一共享实例，定义在 Referee_System.c。
  */
-//extern Referee_System_Info_TypeDef Referee_Info;
 extern Referee_System_Info_TypeDef Referee_System_Info;
 
 /* Exported functions prototypes ---------------------------------------------*/
+/* 接收统计和最近原始字节，用于区分有串口数据、CRC 正确及载荷可解析等状态。 */
 typedef struct
 {
   uint32_t rx_event_count;
@@ -737,7 +703,5 @@ typedef struct
 extern Referee_Debug_Info_t g_referee_debug_info;
 extern void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len);
 extern const Referee_Debug_Info_t *Referee_System_GetDebugInfo(void);
-
-extern uint8_t UI_Seq;
 
 #endif //REFEREE_INFO_H

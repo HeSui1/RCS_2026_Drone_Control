@@ -38,6 +38,7 @@ typedef struct
     uint8_t secondary_updated;
 } USART_PID_AutoTune_State_t;
 
+/* 串口层的接收活动与恢复统计，不等同于裁判协议校验或 UI 显示状态。 */
 typedef struct
 {
     uint32_t referee_last_rx_tick_ms;
@@ -46,10 +47,11 @@ typedef struct
     uint32_t vt03_last_rx_tick_ms;
     uint32_t vt03_last_recover_tick_ms;
     uint32_t vt03_recover_count;
-    uint8_t referee_rx_online;
+    uint8_t referee_rx_online; /* 最近收到原始字节，不保证这些字节组成有效裁判帧。 */
     uint8_t vt03_rx_online;
 } BSP_UART_Comm_State_t;
 
+/* 完整裁判帧发送出口；限流丢弃或发送错误不会通过本接口返回。 */
 extern void RefereeSend(uint8_t *send, uint16_t tx_len);
 
 extern void BSP_USART_Init(void);
@@ -73,6 +75,7 @@ extern void USART_PID_AutoTune_ProcessByte(uint8_t byte);
 extern void USART_PID_AutoTune_ProcessBuffer(const uint8_t *data, uint16_t len);
 extern void USART_PID_AutoTune_SendStatus(void);
 extern const USART_PID_AutoTune_State_t *USART_PID_AutoTune_GetState(void);
+/* 由检测任务周期调用，按接收活动超时触发 DMA 恢复。 */
 extern void BSP_UART_CommMonitor(void);
 extern uint8_t BSP_UART_TakeRefereeRecoveredEvent(void);
 extern const BSP_UART_Comm_State_t *BSP_UART_GetCommState(void);

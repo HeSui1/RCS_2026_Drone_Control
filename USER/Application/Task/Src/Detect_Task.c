@@ -16,7 +16,7 @@
 #include "cmsis_os.h"
 #include "Detect_Task.h"
 #include "Control_Task.h"
-#include "Remote_Control_COD.h"
+#include "DR16.h"
 #include "bsp_gpio.h"
 #include "bsp_uart.h"
 #include "VT03.h"
@@ -44,7 +44,7 @@ void Detect_Task(void const * argument)
   for(;;)
   {
 
-    Remote_Message_Moniter(&remote_ctrl); 
+    DR16_Monitor();
 		VT03_Monitor();
         BSP_UART_CommMonitor();
 

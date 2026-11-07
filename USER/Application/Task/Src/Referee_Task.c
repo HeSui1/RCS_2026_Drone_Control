@@ -1,518 +1,420 @@
+/**
+ * @file Referee_Task.c
+ * @brief 无人机裁判 UI 应用：布局、业务状态转换、刷新调度与重建。
+ * @note 接收解析由 Referee_System 负责，图元构造与发包由 referee_UI 负责。
+ */
 #include "Referee_Task.h"
 #include "Referee_System.h"
 #include "referee_UI.h"
-#include "judgement_ui_compat.h"
 #include "Control_Task.h"
+#include "VT03.h"
+#include "shoot.h"
+#include "bsp_uart.h"
 #include "cmsis_os.h"
 #include "main.h"
-#include "VT03.h"
-uint8_t UI_Seq;                                      // 包序号，供整个referee文件使用
 
-/* === 引入你在 Referee_System_Info.c 中定义的全局变量 === */
-extern Referee_System_Info_TypeDef Referee_System_Info;
-
-Referee_Interactive_info_t Robot_UI_State;
-
-/* 本地指针，用于方便地操作 UI 和裁判系统数据 */
-static Referee_Interactive_info_t *Interactive_data;
-static Referee_System_Info_TypeDef *referee_recv_info;
-
-/* UI 图层相关的结构体实例 */
-
-/* 只保留我们需要画的三个圈 */
-static Graph_Data_t UI_aim_circles[3];
-
-static Graph_Data_t UI_shoot_line[10]; // 射击准线
-static Graph_Data_t UI_Energy[3];      // 电容能量条
-static String_Data_t UI_State_sta[6];  // 机器人状态, 静态只需画一次
-static String_Data_t UI_State_dyn[6];  // 机器人状态, 动态先add才能change
-
-static uint32_t shoot_line_location[10] = {540, 960, 490, 515, 565};
-
-/* 内部函数声明 */
-static void DeterminRobotID(void);
-static void MyUIRefresh(Referee_System_Info_TypeDef *ref_info, Referee_Interactive_info_t *_Interactive_data);
-static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data);
-static void RobotModeTest(Referee_Interactive_info_t *_Interactive_data);
-static void RebuildCompatTextUI(referee_id_t *id, uint8_t force_add);
 #ifndef REFEREE_UI_TX_ENABLE_DEFAULT
 #define REFEREE_UI_TX_ENABLE_DEFAULT 1U
 #endif
+
+/* 界面布局参数只属于应用层，调整位置、字号时不应修改协议组件。 */
+#define UI_AIM_CENTER_X 960U
+#define UI_AIM_CENTER_Y 540U
+#define UI_AIM_RADIUS 20U
+#define UI_STATUS_TEXT_X (UI_AIM_CENTER_X + 530U)
+#define UI_PITCH_TEXT_Y (UI_AIM_CENTER_Y + 100U)
+#define UI_PITCH_TEXT_SIZE 36U
+#define UI_STATUS_TEXT_SIZE 32U
+/* 每 50ms 更新一项文字，七项轮询；首次 ADD 单独按 40ms 间隔发送。 */
+#define UI_TEXT_REFRESH_INTERVAL_MS 50U
+#define UI_TEXT_CREATE_INTERVAL_MS 40U
+#define UI_TASK_INTERVAL_MS 10U
+
+/* 日常刷新顺序；首次建立文字的顺序由 creation_order 单独指定。 */
+typedef enum
+{
+    UI_TEXT_PITCH,
+    UI_TEXT_VT03,
+    UI_TEXT_FIRE_MODE,
+    UI_TEXT_GIMBAL_ENABLE,
+    UI_TEXT_FRICTION_CURRENT,
+    UI_TEXT_LOADER_CURRENT,
+    UI_TEXT_RECOVERY,
+    UI_TEXT_COUNT
+} RefereeUIStatusText;
+
+/* 本任务的界面状态；BSP 只通过公开接口请求重建，不直接操作此结构。 */
+typedef struct
+{
+    Referee_System_Info_TypeDef *referee; /* 接收组件的共享结果，不是数据副本。 */
+    uint8_t aim_group_added;             /* 已提交准线 ADD，不代表客户端已显示。 */
+    uint8_t last_key_g;                  /* 用于识别 G 键按下边沿。 */
+    volatile uint8_t rebuild_requested;  /* 可由串口恢复路径异步置位；不是请求队列。 */
+    uint8_t text_refresh_index;          /* 下一项要刷新的状态文字。 */
+    uint32_t last_text_refresh_tick_ms;
+    uint16_t last_robot_id;              /* 上次有效地址，用于检测身份变化。 */
+    uint16_t last_client_id;
+} RefereeUIAppContext;
+
+static RefereeUIAppContext s_ui;
 uint8_t g_referee_ui_tx_enabled = REFEREE_UI_TX_ENABLE_DEFAULT;
-static uint8_t g_center_circle_added = 0U; 
-static uint8_t g_last_key_g = 0U;
-static uint8_t g_ui_force_refresh = 0U;
-static uint32_t g_last_pitch_ui_tick_ms = 0U;
-static uint8_t g_ui_text_refresh_toggle = 0U;
-static uint16_t g_last_ui_robot_id = 0U;
-static uint16_t g_last_ui_client_id = 0U;
-Referee_UI_Debug_t g_referee_ui_debug = {0};
+Referee_UI_Debug_t g_referee_ui_debug;
 
-void Referee_UI_RequestRefresh(void)
+/* 只置位，不在串口回调中绘图、等待或发送；重建统一由任务执行。 */
+void Referee_UI_RequestRefresh(void) { s_ui.rebuild_requested = 1U; }
+
+/* 调试镜像只用于观察本地状态，序号显示的是文字/删除包序号。 */
+static void RefereeUIApp_UpdateDebug(void)
 {
-    g_ui_force_refresh = 1U;
-}
-
-/**
- * @brief 初始化裁判系统交互任务
- */
-void UITaskInit(Referee_Interactive_info_t *UI_data)
-{
-    // 将操作指针指向全局的裁判系统数据结构体
-    referee_recv_info = &Referee_System_Info;
-    // 获取 UI 绘制需要的机器人状态数据 (如底盘模式、云台模式)
-    Interactive_data = UI_data;
-    // 标记初始化完成
-    referee_recv_info->init_flag = 1;
-
     g_referee_ui_debug.ui_tx_enabled = g_referee_ui_tx_enabled;
-    g_referee_ui_debug.center_circle_added = g_center_circle_added;
-    g_referee_ui_debug.ui_seq = UI_Seq;
+    g_referee_ui_debug.aim_group_added = s_ui.aim_group_added;
+    g_referee_ui_debug.ui_seq = RefereeUI_GetTextSequence();
 }
 
-/**
- * @brief 判断各种ID，计算出需要发送到的客户端(选手端)ID
+/* 身份升级入口：依据裁判原始 robot_id 映射客户端，不修改接收的身份数据。
+ * 当前分支使用十进制机器人编号；角色、阵营或客户端规则变化时需同步调整。
  */
-static void DeterminRobotID(void)
+static void RefereeUIApp_UpdateAddress(void)
 {
-    uint16_t robot_id;
-
-    if (referee_recv_info->robot_status.robot_id == 0U)
+    referee_id_t *address = &s_ui.referee->referee_id;
+    uint16_t robot_id = s_ui.referee->robot_status.robot_id;
+    if (robot_id == 0U)
     {
+        /* 保留旧策略：ID 为零时沿用已知地址；地址有效不等于通信在线。 */
         return;
     }
 
-    // id 小于 7 是红色, 大于 7 是蓝色, 0 为红色，1 为蓝色
-    referee_recv_info->referee_id.Robot_Color = referee_recv_info->robot_status.robot_id > 7 ? Robot_Blue : Robot_Red;
-    referee_recv_info->referee_id.Robot_ID = referee_recv_info->robot_status.robot_id;
-    robot_id = referee_recv_info->referee_id.Robot_ID;
-
+    address->Robot_Color = (robot_id > 7U) ? Robot_Blue : Robot_Red;
+    address->Robot_ID = robot_id;
     switch (robot_id)
     {
     case 1U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_HERO_ID;
+        address->Cilent_ID = CLIENT_RED_HERO_ID;
         break;
     case 2U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_ENGINEER_ID;
+        address->Cilent_ID = CLIENT_RED_ENGINEER_ID;
         break;
     case 3U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_3_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_RED_3_INFANTEY_ID;
         break;
     case 4U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_4_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_RED_4_INFANTEY_ID;
         break;
     case 5U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_5_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_RED_5_INFANTEY_ID;
         break;
     case 6U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_RED_AERIAL_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_RED_AERIAL_INFANTEY_ID;
         break;
     case 101U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_HERO_ID;
+        address->Cilent_ID = CLIENT_BLUE_HERO_ID;
         break;
     case 102U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_ENGINEER_ID;
+        address->Cilent_ID = CLIENT_BLUE_ENGINEER_ID;
         break;
     case 103U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_3_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_BLUE_3_INFANTEY_ID;
         break;
     case 104U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_4_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_BLUE_4_INFANTEY_ID;
         break;
     case 105U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_5_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_BLUE_5_INFANTEY_ID;
         break;
     case 106U:
-        referee_recv_info->referee_id.Cilent_ID = CLIENT_BLUE_AERIAL_INFANTEY_ID;
+        address->Cilent_ID = CLIENT_BLUE_AERIAL_INFANTEY_ID;
         break;
     default:
-        referee_recv_info->referee_id.Cilent_ID = 0U;
+        address->Cilent_ID = 0U;
         break;
     }
-
-    referee_recv_info->referee_id.Receiver_Robot_ID = 0;
-    g_referee_ui_debug.robot_color = referee_recv_info->referee_id.Robot_Color;
-    g_referee_ui_debug.robot_id = referee_recv_info->referee_id.Robot_ID;
-    g_referee_ui_debug.client_id = referee_recv_info->referee_id.Cilent_ID;
-    g_referee_ui_debug.receiver_robot_id = referee_recv_info->referee_id.Receiver_Robot_ID;
+    address->Receiver_Robot_ID = 0U;
+    g_referee_ui_debug.robot_color = address->Robot_Color;
+    g_referee_ui_debug.robot_id = address->Robot_ID;
+    g_referee_ui_debug.client_id = address->Cilent_ID;
+    g_referee_ui_debug.receiver_robot_id = address->Receiver_Robot_ID;
 }
 
-static void RebuildCompatTextUI(referee_id_t *id, uint8_t force_add)
+/* 七图准线共用稳定的三字节名称，后续 CHANGE/DELETE 依靠名称定位对象。 */
+static void RefereeUIApp_DrawAim(uint32_t operation)
 {
-    if (id == NULL)
+    Graph_Data_t graphs[7];
+    uint16_t cx = UI_AIM_CENTER_X;
+    uint16_t cy = UI_AIM_CENTER_Y;
+    RefereeUI_BuildCircle(&graphs[0], "aim", operation, 2U, UI_Color_Main, 2U, cx, cy, UI_AIM_RADIUS);
+    RefereeUI_BuildLine(&graphs[1], "aml", operation, 2U, UI_Color_Main, 2U, cx, cy + 20U, cx, cy - 20U);
+    RefereeUI_BuildLine(&graphs[2], "amh", operation, 2U, UI_Color_Main, 2U, cx - 20U, cy, cx + 20U, cy);
+    /* 上方阶梯准线用于补偿弹着点高于光学中心的情况。 */
+    RefereeUI_BuildLine(&graphs[3], "a01", operation, 1U, UI_Color_Main, 2U, cx, cy + 28U, cx, cy + 110U);
+    RefereeUI_BuildLine(&graphs[4], "a02", operation, 1U, UI_Color_Main, 2U, cx - 18U, cy + 42U, cx + 18U,
+                        cy + 42U);
+    RefereeUI_BuildLine(&graphs[5], "a03", operation, 1U, UI_Color_Main, 2U, cx - 26U, cy + 70U, cx + 26U,
+                        cy + 70U);
+    RefereeUI_BuildLine(&graphs[6], "a04", operation, 1U, UI_Color_Main, 2U, cx - 36U, cy + 98U, cx + 36U,
+                        cy + 98U);
+    RefereeUI_SendGraphs(&s_ui.referee->referee_id, 7U, graphs);
+
+    g_referee_ui_debug.circle_x = UI_AIM_CENTER_X;
+    g_referee_ui_debug.circle_y = UI_AIM_CENTER_Y;
+    g_referee_ui_debug.circle_radius = UI_AIM_RADIUS;
+    g_referee_ui_debug.circle_color = UI_Color_Main;
+    g_referee_ui_debug.circle_layer = 2U;
+}
+
+/* 业务数据和显示含义在此转换，组件不读取控制任务、VT03 或通信状态。
+ * operation 首次为 ADD，轮询为 CHANGE；这些本地状态没有客户端回执。
+ */
+static void RefereeUIApp_DrawStatusText(RefereeUIStatusText item, uint32_t operation)
+{
+    String_Data_t text;
+    uint32_t color = UI_Color_White;
+    switch (item)
     {
+    case UI_TEXT_PITCH:
+        RefereeUI_BuildText(&text, "pit", operation, 3U, UI_Color_Cyan, UI_PITCH_TEXT_SIZE, 2U,
+                            UI_STATUS_TEXT_X, UI_PITCH_TEXT_Y, "P%.1f", (double)g_ui_pitch_deg);
+        break;
+    case UI_TEXT_VT03:
+    {
+        static const char heartbeat_chars[4] = {'|', '/', '-', '\\'};
+        char heartbeat = heartbeat_chars[(HAL_GetTick() / 200U) & 0x03U];
+        color = UI_Color_Green;
+        if (vt03_info.is_lost)
+        {
+            color = UI_Color_Purplish_red;
+            heartbeat = 'X';
+        }
+        RefereeUI_BuildText(&text, "v03", operation, 3U, color, UI_STATUS_TEXT_SIZE, 2U, UI_STATUS_TEXT_X,
+                            UI_PITCH_TEXT_Y - 40U, "VT:%s %c", vt03_info.is_lost ? "OFF" : "ON", heartbeat);
+        break;
+    }
+    case UI_TEXT_FIRE_MODE:
+    {
+        /* 显示选定射击模式；反转状态优先，并用摩擦轮状态决定提示颜色。 */
+        const char *mode = "STOP";
+        if (g_ui_loader_mode_state == LOAD_REVERSE)
+        {
+            color = UI_Color_Purplish_red;
+            mode = "REV";
+        }
+        else if (g_ui_fire_mode_selected == LOAD_1_BULLET)
+        {
+            color = (g_ui_friction_state == FRICTION_ON) ? UI_Color_Green : UI_Color_White;
+            mode = "SINGLE";
+        }
+        else if (g_ui_fire_mode_selected == LOAD_3_BULLET)
+        {
+            color = (g_ui_friction_state == FRICTION_ON) ? UI_Color_Green : UI_Color_White;
+            mode = "TRIPLE";
+        }
+        else if (g_ui_fire_mode_selected == LOAD_BURSTFIRE)
+        {
+            color = (g_ui_friction_state == FRICTION_ON) ? UI_Color_Green : UI_Color_White;
+            mode = "BURST";
+        }
+        else
+        {
+            color = (g_ui_friction_state == FRICTION_ON) ? UI_Color_White : UI_Color_Purplish_red;
+        }
+        RefereeUI_BuildText(&text, "fmd", operation, 3U, color, UI_STATUS_TEXT_SIZE, 2U, UI_STATUS_TEXT_X,
+                            UI_PITCH_TEXT_Y - 120U, "FM:%s", mode);
+        break;
+    }
+    case UI_TEXT_GIMBAL_ENABLE:
+        color = g_ui_gimbal_enabled_state ? UI_Color_Green : UI_Color_Purplish_red;
+        RefereeUI_BuildText(&text, "gmb", operation, 3U, color, UI_STATUS_TEXT_SIZE, 2U, UI_STATUS_TEXT_X,
+                            UI_PITCH_TEXT_Y - 80U, "GM:%s", g_ui_gimbal_enabled_state ? "ON" : "OFF");
+        break;
+    case UI_TEXT_FRICTION_CURRENT:
+        RefereeUI_BuildText(&text, "fct", operation, 3U, UI_Color_White, UI_STATUS_TEXT_SIZE, 2U,
+                            UI_STATUS_TEXT_X, UI_PITCH_TEXT_Y - 160U, "FC:%d", (int)g_ui_friction_current);
+        break;
+    case UI_TEXT_LOADER_CURRENT:
+        RefereeUI_BuildText(&text, "lct", operation, 3U, UI_Color_White, UI_STATUS_TEXT_SIZE, 2U,
+                            UI_STATUS_TEXT_X, UI_PITCH_TEXT_Y - 200U, "LC:%d", (int)g_ui_loader_current);
+        break;
+    case UI_TEXT_RECOVERY:
+    {
+        /* 恢复后三秒高亮，之后显示累计恢复次数，不把恢复次数当作在线状态。 */
+        const BSP_UART_Comm_State_t *comm = BSP_UART_GetCommState();
+        uint32_t now_ms = HAL_GetTick();
+        uint8_t recent_recovery;
+        if (comm == NULL)
+        {
+            return;
+        }
+        recent_recovery =
+            (((comm->referee_recover_count > 0U) && (now_ms - comm->referee_last_recover_tick_ms < 3000U)) ||
+             ((comm->vt03_recover_count > 0U) && (now_ms - comm->vt03_last_recover_tick_ms < 3000U)))
+                ? 1U
+                : 0U;
+        if (recent_recovery != 0U)
+        {
+            color = UI_Color_Yellow;
+        }
+        else if (comm->referee_recover_count > 0U || comm->vt03_recover_count > 0U)
+        {
+            color = UI_Color_Orange;
+        }
+        RefereeUI_BuildText(&text, "rcv", operation, 3U, color, UI_STATUS_TEXT_SIZE, 2U, UI_STATUS_TEXT_X,
+                            UI_PITCH_TEXT_Y - 240U, "RC:R%lu V%lu%s",
+                            (unsigned long)comm->referee_recover_count,
+                            (unsigned long)comm->vt03_recover_count, recent_recovery ? " *" : "");
+        break;
+    }
+    default:
         return;
     }
-
-    JudgementUICompat_DrawPitchText(id, g_ui_pitch_deg, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawVT03Status(id, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawGimbalEnable(id, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawFireMode(id, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawFrictionCurrent(id, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawLoaderCurrent(id, force_add);
-    osDelay(40);
-    JudgementUICompat_DrawRecoverStatus(id, force_add);
+    RefereeUI_SendText(&s_ui.referee->referee_id, &text);
 }
 
-/**
- * @brief UI 静态初始化，在 RTOS 任务死循环前调用一次
- */
-void MyUIInit(void)
+/* 首次创建全部文字；创建顺序和间隔保留区域赛有效链路的行为。 */
+static void RefereeUIApp_CreateStatusText(void)
 {
+    static const RefereeUIStatusText creation_order[UI_TEXT_COUNT] = {UI_TEXT_PITCH,
+                                                                      UI_TEXT_VT03,
+                                                                      UI_TEXT_GIMBAL_ENABLE,
+                                                                      UI_TEXT_FIRE_MODE,
+                                                                      UI_TEXT_FRICTION_CURRENT,
+                                                                      UI_TEXT_LOADER_CURRENT,
+                                                                      UI_TEXT_RECOVERY};
+    uint8_t i;
+    for (i = 0U; i < UI_TEXT_COUNT; ++i)
+    {
+        RefereeUIApp_DrawStatusText(creation_order[i], UI_Graph_ADD);
+        if (i + 1U < UI_TEXT_COUNT)
+        {
+            osDelay(UI_TEXT_CREATE_INTERVAL_MS);
+        }
+    }
+}
+
+/* 先绑定裁判状态再访问地址；此函数不配置串口，也不等待裁判上线。 */
+static void RefereeUIApp_Init(void)
+{
+    s_ui.referee = &Referee_System_Info;
+    /* 保留兼容元数据：表示应用执行了初始化，不是接收在线标志。 */
+    s_ui.referee->init_flag = 1U;
+    RefereeUIApp_UpdateDebug();
+    RefereeUIApp_UpdateAddress();
     if (g_referee_ui_tx_enabled == 0U)
     {
         return;
     }
 
-    if (!referee_recv_info->init_flag)
+    s_ui.aim_group_added = 0U;
+    s_ui.last_text_refresh_tick_ms = HAL_GetTick();
+    s_ui.text_refresh_index = 0U;
+    s_ui.last_robot_id = s_ui.referee->referee_id.Robot_ID;
+    s_ui.last_client_id = s_ui.referee->referee_id.Cilent_ID;
+    if (s_ui.last_robot_id == 0U || s_ui.last_client_id == 0U)
     {
-        vTaskDelete(NULL); 
-    }
-
-    DeterminRobotID();
-    JudgementUICompat_Init();
-    g_center_circle_added = 0U;
-    g_last_pitch_ui_tick_ms = HAL_GetTick();
-    g_ui_text_refresh_toggle = 0U;
-    g_last_ui_robot_id = referee_recv_info->referee_id.Robot_ID;
-    g_last_ui_client_id = referee_recv_info->referee_id.Cilent_ID;
-
-    if ((referee_recv_info->referee_id.Robot_ID == 0U) ||
-        (referee_recv_info->referee_id.Cilent_ID == 0U))
-    {
+        /* 启动时没有身份则暂不发送，主循环在取得有效地址后补建界面。 */
         return;
     }
 
-    // 1. 清空残留
-    UIDelete(&referee_recv_info->referee_id, UI_Data_Del_ALL, 0);
-    osDelay(200); 
-
-    JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
-    g_center_circle_added = 1U;
+    RefereeUI_Delete(&s_ui.referee->referee_id, UI_Data_Del_ALL, 0U);
+    osDelay(200U);
+    RefereeUIApp_DrawAim(UI_Graph_ADD);
+    s_ui.aim_group_added = 1U;
     g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
-    g_referee_ui_debug.ui_send_count++;
+    ++g_referee_ui_debug.ui_send_count;
     g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
-    
-    // 防丢包，重发一次
-    osDelay(150);
-    JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
-    osDelay(40);
-    RebuildCompatTextUI(&referee_recv_info->referee_id, 1U);
-    g_referee_ui_debug.last_graph_op = UI_Graph_Change;
-    g_referee_ui_debug.ui_send_count++;
+    /* 保留启动时准线双发及间隔，暂不在注释整理阶段改变传输行为。 */
+    osDelay(150U);
+    RefereeUIApp_DrawAim(UI_Graph_ADD);
+    osDelay(UI_TEXT_CREATE_INTERVAL_MS);
+    RefereeUIApp_CreateStatusText();
+    g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
+    ++g_referee_ui_debug.ui_send_count;
     g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
 }
 
-/**
- * @brief UI 动态刷新核心函数
- */
-static void MyUIRefresh(Referee_System_Info_TypeDef *ref_info, Referee_Interactive_info_t *_Interactive_data)
+/* 单轮调度：地址/G 键/恢复事件触发重建，否则按时间轮询一项文字。 */
+static void RefereeUIApp_Update(void)
 {
-//    // 1. 检查状态枚举是否发生变化，并更新脏标记 (flag)
-//    UIChangeCheck(_Interactive_data);
-
-//    // 2. 根据 flag 的情况，针对性地推送更改指令 (UI_Graph_Change)
-//    if (_Interactive_data->Referee_Interactive_Flag.chassis_flag == 1)
-//    {
-//        switch (_Interactive_data->chassis_mode)
-//        {
-//        case CHASSIS_ZERO_FORCE:
-//            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "zeroforce");
-//            break;
-//        case CHASSIS_ROTATE:
-//            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "rotate   ");
-//            break;
-//        case CHASSIS_NO_FOLLOW:
-//            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "nofollow ");
-//            break;
-//        case CHASSIS_FOLLOW_GIMBAL_YAW:
-//            UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "follow   ");
-//            break;
-//        }
-//        UICharRefresh(&ref_info->referee_id, UI_State_dyn[0]);
-//        _Interactive_data->Referee_Interactive_Flag.chassis_flag = 0; // 清除标记
-//    }
-
-//    if (_Interactive_data->Referee_Interactive_Flag.gimbal_flag == 1)
-//    {
-//        switch (_Interactive_data->gimbal_mode)
-//        {
-//        case GIMBAL_ZERO_FORCE:
-//            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "zeroforce");
-//            break;
-//        case GIMBAL_FREE_MODE:
-//            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "free     ");
-//            break;
-//        case GIMBAL_GYRO_MODE:
-//            UICharDraw(&UI_State_dyn[1], "sd1", UI_Graph_Change, 8, UI_Color_Yellow, 15, 2, 270, 700, "gyro     ");
-//            break;
-//        }
-//        UICharRefresh(&ref_info->referee_id, UI_State_dyn[1]);
-//        _Interactive_data->Referee_Interactive_Flag.gimbal_flag = 0;
-//    }
-
-//    if (_Interactive_data->Referee_Interactive_Flag.shoot_flag == 1)
-//    {
-//        UICharDraw(&UI_State_dyn[2], "sd2", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 650, _Interactive_data->shoot_mode == SHOOT_ON ? "on " : "off");
-//        UICharRefresh(&ref_info->referee_id, UI_State_dyn[2]);
-//        _Interactive_data->Referee_Interactive_Flag.shoot_flag = 0;
-//    }
-
-//    if (_Interactive_data->Referee_Interactive_Flag.friction_flag == 1)
-//    {
-//        UICharDraw(&UI_State_dyn[3], "sd3", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 600, _Interactive_data->friction_mode == FRICTION_ON ? "on " : "off");
-//        UICharRefresh(&ref_info->referee_id, UI_State_dyn[3]);
-//        _Interactive_data->Referee_Interactive_Flag.friction_flag = 0;
-//    }
-
-//    if (_Interactive_data->Referee_Interactive_Flag.lid_flag == 1)
-//    {
-//        UICharDraw(&UI_State_dyn[4], "sd4", UI_Graph_Change, 8, UI_Color_Pink, 15, 2, 270, 550, _Interactive_data->lid_mode == LID_OPEN ? "open " : "close");
-//        UICharRefresh(&ref_info->referee_id, UI_State_dyn[4]);
-//        _Interactive_data->Referee_Interactive_Flag.lid_flag = 0;
-//    }
-
-//    if (_Interactive_data->Referee_Interactive_Flag.Power_flag == 1)
-//    {
-//        UIFloatDraw(&UI_Energy[1], "sd5", UI_Graph_Change, 8, UI_Color_Green, 18, 2, 2, 750, 230, _Interactive_data->Chassis_Power_Data.chassis_power_mx * 1000);
-//        UILineDraw(&UI_Energy[2], "sd6", UI_Graph_Change, 8, UI_Color_Pink, 30, 720, 160, (uint32_t)750 + _Interactive_data->Chassis_Power_Data.chassis_power_mx * 30, 160);
-//        UIGraphRefresh(&ref_info->referee_id, 2, UI_Energy[1], UI_Energy[2]);
-//        _Interactive_data->Referee_Interactive_Flag.Power_flag = 0;
-//    }
-}
-
-/**
- * @brief  模式切换检测：比对 current 和 last，产生更新 Flag
- */
-static void UIChangeCheck(Referee_Interactive_info_t *_Interactive_data)
-{
-    if (_Interactive_data->chassis_mode != _Interactive_data->chassis_last_mode)
+    uint16_t robot_id;
+    uint16_t client_id;
+    uint8_t address_valid;
+    uint8_t key_g;
+    RefereeUIApp_UpdateAddress();
+    if (g_referee_ui_tx_enabled == 0U)
     {
-        _Interactive_data->Referee_Interactive_Flag.chassis_flag = 1;
-        _Interactive_data->chassis_last_mode = _Interactive_data->chassis_mode;
-    }
-    if (_Interactive_data->gimbal_mode != _Interactive_data->gimbal_last_mode)
-    {
-        _Interactive_data->Referee_Interactive_Flag.gimbal_flag = 1;
-        _Interactive_data->gimbal_last_mode = _Interactive_data->gimbal_mode;
-    }
-    if (_Interactive_data->shoot_mode != _Interactive_data->shoot_last_mode)
-    {
-        _Interactive_data->Referee_Interactive_Flag.shoot_flag = 1;
-        _Interactive_data->shoot_last_mode = _Interactive_data->shoot_mode;
-    }
-    if (_Interactive_data->friction_mode != _Interactive_data->friction_last_mode)
-    {
-        _Interactive_data->Referee_Interactive_Flag.friction_flag = 1;
-        _Interactive_data->friction_last_mode = _Interactive_data->friction_mode;
-    }
-    if (_Interactive_data->lid_mode != _Interactive_data->lid_last_mode)
-    {
-        _Interactive_data->Referee_Interactive_Flag.lid_flag = 1;
-        _Interactive_data->lid_last_mode = _Interactive_data->lid_mode;
-    }
-    if (_Interactive_data->Chassis_Power_Data.chassis_power_mx != _Interactive_data->Chassis_last_Power_Data.chassis_power_mx)
-    {
-        _Interactive_data->Referee_Interactive_Flag.Power_flag = 1;
-        _Interactive_data->Chassis_last_Power_Data.chassis_power_mx = _Interactive_data->Chassis_Power_Data.chassis_power_mx;
-    }
-}
-
-/**
- * @brief  测试用函数，实现模式自动变化，用于在不上遥控器时检查裁判系统链路
- */
-static void RobotModeTest(Referee_Interactive_info_t *_Interactive_data)
-{
-    static uint8_t count = 0;
-    static uint16_t count1 = 0;
-    count++;
-    if (count >= 50)
-    {
-        count = 0;
-        count1++;
-    }
-    switch (count1 % 4)
-    {
-    case 0:
-        _Interactive_data->chassis_mode = CHASSIS_ZERO_FORCE;
-        _Interactive_data->gimbal_mode = GIMBAL_ZERO_FORCE;
-        _Interactive_data->shoot_mode = SHOOT_ON;
-        _Interactive_data->friction_mode = FRICTION_ON;
-        _Interactive_data->lid_mode = LID_OPEN;
-        _Interactive_data->Chassis_Power_Data.chassis_power_mx += 3.5;
-        if (_Interactive_data->Chassis_Power_Data.chassis_power_mx >= 18)
-            _Interactive_data->Chassis_Power_Data.chassis_power_mx = 0;
-        break;
-    case 1:
-        _Interactive_data->chassis_mode = CHASSIS_ROTATE;
-        _Interactive_data->gimbal_mode = GIMBAL_FREE_MODE;
-        _Interactive_data->shoot_mode = SHOOT_OFF;
-        _Interactive_data->friction_mode = FRICTION_OFF;
-        _Interactive_data->lid_mode = LID_CLOSE;
-        break;
-    case 2:
-        _Interactive_data->chassis_mode = CHASSIS_NO_FOLLOW;
-        _Interactive_data->gimbal_mode = GIMBAL_GYRO_MODE;
-        _Interactive_data->shoot_mode = SHOOT_ON;
-        _Interactive_data->friction_mode = FRICTION_ON;
-        _Interactive_data->lid_mode = LID_OPEN;
-        break;
-    case 3:
-        _Interactive_data->chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
-        _Interactive_data->gimbal_mode = GIMBAL_ZERO_FORCE;
-        _Interactive_data->shoot_mode = SHOOT_OFF;
-        _Interactive_data->friction_mode = FRICTION_OFF;
-        _Interactive_data->lid_mode = LID_CLOSE;
-        break;
-    default:
-        break;
-    }
-}
-
-/**
- * @brief 供 FreeRTOS 任务内部调用的单次更新逻辑
- */
-void UITask(void)
-{
-    // 如果你在遥控器控制逻辑中已经能正常修改 _Interactive_data 的值，
-    // 可以把 RobotModeTest 注释掉。初期调试链路时建议保留。
-//    RobotModeTest(Interactive_data);
-
-//    MyUIRefresh(referee_recv_info, Interactive_data);
-}
-
-/**
- * @brief FreeRTOS 任务主函数
- */
-void Referee_Task(void const * argument)
-{
-    /* USER CODE BEGIN Referee_Task */
-
-    // Bind task-local accessors before dereferencing referee/UI state.
-    UITaskInit(&Robot_UI_State);
-
-    DeterminRobotID(); 
-
-    if (g_referee_ui_tx_enabled != 0U)
-    {
-        MyUIInit();
+        RefereeUIApp_UpdateDebug();
+        return;
     }
 
-//    /* Infinite loop */
-    for(;;)
+    robot_id = s_ui.referee->referee_id.Robot_ID;
+    client_id = s_ui.referee->referee_id.Cilent_ID;
+    /* 这里只判断发送目标是否可用；串口接收在线与 CRC 校验是另外两层状态。 */
+    address_valid = (robot_id != 0U && client_id != 0U) ? 1U : 0U;
+    if (address_valid != 0U)
     {
-//				UITask(); // 包含动态刷新逻辑
-        DeterminRobotID();
-        if (g_referee_ui_tx_enabled != 0U)
+        if (s_ui.last_robot_id != 0U && (s_ui.last_robot_id != robot_id || s_ui.last_client_id != client_id))
         {
-            uint16_t current_robot_id = referee_recv_info->referee_id.Robot_ID;
-            uint16_t current_client_id = referee_recv_info->referee_id.Cilent_ID;
-            uint8_t ids_valid = ((current_robot_id != 0U) && (current_client_id != 0U)) ? 1U : 0U;
-
-            if (ids_valid != 0U)
-            {
-                if ((g_last_ui_robot_id != 0U) &&
-                    ((g_last_ui_robot_id != current_robot_id) || (g_last_ui_client_id != current_client_id)))
-                {
-                    g_ui_force_refresh = 1U;
-                }
-
-                g_last_ui_robot_id = current_robot_id;
-                g_last_ui_client_id = current_client_id;
-            }
-            else
-            {
-                g_center_circle_added = 0U;
-                g_ui_text_refresh_toggle = 0U;
-                g_last_pitch_ui_tick_ms = HAL_GetTick();
-                g_last_ui_robot_id = 0U;
-                g_last_ui_client_id = 0U;
-            }
-
-            uint8_t key_g = ((vt03_info.is_lost == false) && (vt03_info.parsed.key.g != 0U)) ? 1U : 0U;
-            if ((key_g != 0U) && (g_last_key_g == 0U))
-            {
-                g_ui_force_refresh = 1U;
-            }
-            g_last_key_g = key_g;
-
-            if ((ids_valid != 0U) && (g_ui_force_refresh != 0U))
-            {
-                JudgementUICompat_DeleteAll(&referee_recv_info->referee_id);
-                g_center_circle_added = 0U;
-                g_ui_text_refresh_toggle = 0U;
-                g_last_pitch_ui_tick_ms = 0U;
-                osDelay(120);
-                g_ui_force_refresh = 0U;
-            }
-
-            uint8_t force_add = (g_center_circle_added == 0U) ? 1U : 0U;
-            if ((ids_valid != 0U) && (force_add != 0U))
-            {
-                JudgementUICompat_DrawAim5(&referee_recv_info->referee_id, 1U);
-                osDelay(40);
-                RebuildCompatTextUI(&referee_recv_info->referee_id, 1U);
-                g_center_circle_added = 1U;
-                g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
-                g_referee_ui_debug.ui_send_count++;
-                g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
-                g_last_pitch_ui_tick_ms = HAL_GetTick();
-                g_referee_ui_debug.circle_x = 960U;
-                g_referee_ui_debug.circle_y = 450U;
-                g_referee_ui_debug.circle_radius = 22U;
-                g_referee_ui_debug.circle_color = UI_Color_Main;
-                g_referee_ui_debug.circle_layer = 2U;
-            }
-            else if ((ids_valid != 0U) && ((HAL_GetTick() - g_last_pitch_ui_tick_ms) >= 50U))
-            {
-                if (g_ui_text_refresh_toggle == 0U)
-                {
-                    JudgementUICompat_DrawPitchText(&referee_recv_info->referee_id, g_ui_pitch_deg, 0U);
-                }
-                else if (g_ui_text_refresh_toggle == 1U)
-                {
-                    JudgementUICompat_DrawVT03Status(&referee_recv_info->referee_id, 0U);
-                }
-                else if (g_ui_text_refresh_toggle == 2U)
-                {
-                    JudgementUICompat_DrawFireMode(&referee_recv_info->referee_id, 0U);
-                }
-                else if (g_ui_text_refresh_toggle == 3U)
-                {
-                    JudgementUICompat_DrawGimbalEnable(&referee_recv_info->referee_id, 0U);
-                }
-                else if (g_ui_text_refresh_toggle == 4U)
-                {
-                    JudgementUICompat_DrawFrictionCurrent(&referee_recv_info->referee_id, 0U);
-                }
-                else if (g_ui_text_refresh_toggle == 5U)
-                {
-                    JudgementUICompat_DrawLoaderCurrent(&referee_recv_info->referee_id, 0U);
-                }
-                else
-                {
-                    JudgementUICompat_DrawRecoverStatus(&referee_recv_info->referee_id, 0U);
-                }
-                g_last_pitch_ui_tick_ms = HAL_GetTick();
-                g_ui_text_refresh_toggle = (uint8_t)((g_ui_text_refresh_toggle + 1U) % 7U);
-                g_referee_ui_debug.ui_send_count++;
-                g_referee_ui_debug.last_send_tick_ms = g_last_pitch_ui_tick_ms;
-            }
+            s_ui.rebuild_requested = 1U;
         }
-
-        g_referee_ui_debug.ui_tx_enabled = g_referee_ui_tx_enabled;
-        g_referee_ui_debug.center_circle_added = g_center_circle_added;
-        g_referee_ui_debug.ui_seq = UI_Seq;
-        
-        osDelay(10);
+        s_ui.last_robot_id = robot_id;
+        s_ui.last_client_id = client_id;
     }
-//    /* USER CODE END Referee_Task */
-}
-		
-		
+    else
+    {
+        s_ui.aim_group_added = 0U;
+        s_ui.text_refresh_index = 0U;
+        s_ui.last_text_refresh_tick_ms = HAL_GetTick();
+        s_ui.last_robot_id = 0U;
+        s_ui.last_client_id = 0U;
+    }
 
+    /* 长按不连续重建；只有在线 VT03 的 G 键按下边沿触发一次请求。 */
+    key_g = (!vt03_info.is_lost && vt03_info.parsed.key.g != 0U) ? 1U : 0U;
+    if (key_g != 0U && s_ui.last_key_g == 0U)
+    {
+        s_ui.rebuild_requested = 1U;
+    }
+    s_ui.last_key_g = key_g;
+
+    if (address_valid != 0U && s_ui.rebuild_requested != 0U)
+    {
+        /* 先删除旧对象，再由下方 ADD 分支重建；删除没有客户端确认。 */
+        RefereeUI_Delete(&s_ui.referee->referee_id, UI_Data_Del_ALL, 0U);
+        s_ui.aim_group_added = 0U;
+        s_ui.text_refresh_index = 0U;
+        s_ui.last_text_refresh_tick_ms = 0U;
+        osDelay(120U);
+        s_ui.rebuild_requested = 0U;
+    }
+    if (address_valid != 0U && s_ui.aim_group_added == 0U)
+    {
+        RefereeUIApp_DrawAim(UI_Graph_ADD);
+        osDelay(UI_TEXT_CREATE_INTERVAL_MS);
+        RefereeUIApp_CreateStatusText();
+        s_ui.aim_group_added = 1U;
+        g_referee_ui_debug.last_graph_op = UI_Graph_ADD;
+        ++g_referee_ui_debug.ui_send_count;
+        g_referee_ui_debug.last_send_tick_ms = HAL_GetTick();
+        s_ui.last_text_refresh_tick_ms = HAL_GetTick();
+    }
+    else if (address_valid != 0U &&
+             HAL_GetTick() - s_ui.last_text_refresh_tick_ms >= UI_TEXT_REFRESH_INTERVAL_MS)
+    {
+        RefereeUIApp_DrawStatusText((RefereeUIStatusText)s_ui.text_refresh_index, UI_Graph_Change);
+        s_ui.last_text_refresh_tick_ms = HAL_GetTick();
+        s_ui.text_refresh_index = (uint8_t)((s_ui.text_refresh_index + 1U) % UI_TEXT_COUNT);
+        ++g_referee_ui_debug.ui_send_count;
+        g_referee_ui_debug.last_send_tick_ms = s_ui.last_text_refresh_tick_ms;
+    }
+    RefereeUIApp_UpdateDebug();
+}
+
+/* FreeRTOS 注册的任务入口；初始化和业务更新均走同一应用状态。 */
+void Referee_Task(void const *argument)
+{
+    (void)argument;
+    RefereeUIApp_Init();
+    for (;;)
+    {
+        RefereeUIApp_Update();
+        osDelay(UI_TASK_INTERVAL_MS);
+    }
+}

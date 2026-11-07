@@ -1,7 +1,12 @@
 #include "Quaternion.h"
 #include "Kalman_Filter.h"
 #include "arm_math.h"
+#include "math_utils.h"
+#include <math.h>
+#include <string.h>
 
+/* æœ¬å§¿æ€æ¨¡åž‹çš„çŽ¯å¢ƒé‡åŠ›å‚æ•°ï¼Œå•ä½ m/sÂ²ï¼Œä»…ç”¨äºŽåŠ é€Ÿåº¦æ¨¡é•¿åˆ¤å®šï¼›ä¿ç•™åŽŸå€¼ã€‚ */
+#define GravityAccel 9.7887f
 
 static float Fast_InverseSqrt(float x);
 
@@ -202,17 +207,17 @@ static void QuaternionEKF_H_Update(KalmanFilter_Info_TypeDef *KF){
 
 static bool QuaternionEKF_ChiSqrtTest(KalmanFilter_Info_TypeDef *KF){
  
-  // Cache_Matrix[0] = inverse(H¡¤Pminus¡¤HT + R)¡¤(z(k) - h(Xhatminus))
+  // Cache_Matrix[0] = inverse(HÂ·PminusÂ·HT + R)Â·(z(k) - h(Xhatminus))
   KF->Mat.Cache_Matrix[0].numRows = KF->Mat.Cache_Matrix[1].numRows;
   KF->Mat.Cache_Matrix[0].numCols = 1;
   KF->MatStatus = Matrix_Multiply(&KF->Mat.Cache_Matrix[1], &KF->Mat.Cache_Vector[1], &KF->Mat.Cache_Matrix[0]);
 
- // Cache_Vector[0] = (z(k) - h(Xhatminus)'
+ // Cache_Vector[0] = residual^Tï¼›å¿…é¡»è½¬ç½® 3x1 æ®‹å·®ï¼Œä¸èƒ½æŠŠ 3x3 é€†çŸ©é˜µå†™å…¥å‘é‡ç¼“å†²ã€‚
 	KF->Mat.Cache_Vector[0].numRows = 1;
   KF->Mat.Cache_Vector[0].numCols = KF->Mat.Cache_Matrix[1].numRows;
-  KF->MatStatus = Matrix_Transpose(&KF->Mat.Cache_Matrix[1], &KF->Mat.Cache_Vector[0]);
+  KF->MatStatus = Matrix_Transpose(&KF->Mat.Cache_Vector[1], &KF->Mat.Cache_Vector[0]);
 	
-// ChiSquare_Matrix = (z(k) - h(Xhatminus)'¡¤inverse(H¡¤Pminus¡¤HT + R)¡¤(z(k) - h(Xhatminus)) */
+// ChiSquare_Matrix = (z(k) - h(Xhatminus)'Â·inverse(HÂ·PminusÂ·HT + R)Â·(z(k) - h(Xhatminus)) */
   KF->MatStatus = Matrix_Multiply(&KF->Mat.Cache_Vector[0], &KF->Mat.Cache_Matrix[0], &KF->ChiSquareTest.ChiSquare_Matrix);
 	
 	if (KF->ChiSquareTest.ChiSquare_Data[0] < 0.5f * KF->ChiSquareTest.ChiSquareTestThresholds)
@@ -271,12 +276,12 @@ static void QuaternionEKF_xhat_Update(KalmanFilter_Info_TypeDef *KF){
 	  /* HT */
   KF->MatStatus = Matrix_Transpose(&KF->Mat.H,&KF->Mat.HT);
 
-  /* Cache_Matrix[0] = H¡¤Pminus */
+  /* Cache_Matrix[0] = HÂ·Pminus */
   KF->Mat.Cache_Matrix[0].numRows = KF->Mat.H.numRows;
   KF->Mat.Cache_Matrix[0].numCols = KF->Mat.Pminus.numCols;
   KF->MatStatus = Matrix_Multiply(&KF->Mat.H, &KF->Mat.Pminus, &KF->Mat.Cache_Matrix[0]);
 
-  /* Cache_Matrix[1] = H¡¤Pminus¡¤HT */
+  /* Cache_Matrix[1] = HÂ·PminusÂ·HT */
   KF->Mat.Cache_Matrix[1].numRows = KF->Mat.Cache_Matrix[0].numRows;
   KF->Mat.Cache_Matrix[1].numCols = KF->Mat.HT.numCols;
   KF->MatStatus = Matrix_Multiply(&KF->Mat.Cache_Matrix[0], &KF->Mat.HT, &KF->Mat.Cache_Matrix[1]); 
@@ -286,7 +291,7 @@ static void QuaternionEKF_xhat_Update(KalmanFilter_Info_TypeDef *KF){
   KF->Mat.K_denominator.numCols = KF->Mat.R.numCols;
   KF->MatStatus = Matrix_Add(&KF->Mat.Cache_Matrix[1], &KF->Mat.R, &KF->Mat.K_denominator);
 
-  /* Cache_Matrix[1] = inverse(H¡¤Pminus¡¤HT + R) */
+  /* Cache_Matrix[1] = inverse(HÂ·PminusÂ·HT + R) */
   KF->MatStatus = Matrix_Inverse(&KF->Mat.K_denominator, &KF->Mat.Cache_Matrix[1]);
 	
   KF->Mat.Cache_Vector[0].numRows = KF->Mat.H.numRows;
@@ -318,12 +323,12 @@ static void QuaternionEKF_xhat_Update(KalmanFilter_Info_TypeDef *KF){
     return;
   }
 
-  /* Cache_Matrix[0] = Pminus¡¤HT */
+  /* Cache_Matrix[0] = PminusÂ·HT */
   KF->Mat.Cache_Matrix[0].numRows = KF->Mat.Pminus.numRows;
   KF->Mat.Cache_Matrix[0].numCols = KF->Mat.HT.numCols;
   KF->MatStatus = Matrix_Multiply(&KF->Mat.Pminus, &KF->Mat.HT, &KF->Mat.Cache_Matrix[0]);
 
-  /* k = Pminus¡¤HT¡¤inverse(H¡¤Pminus¡¤HT + R) */
+  /* k = PminusÂ·HTÂ·inverse(HÂ·PminusÂ·HT + R) */
   KF->MatStatus = Matrix_Multiply(&KF->Mat.Cache_Matrix[0], &KF->Mat.Cache_Matrix[1], &KF->Mat.K);
 	
 	/* The smaller the rk , the greater the gain */
@@ -333,7 +338,7 @@ static void QuaternionEKF_xhat_Update(KalmanFilter_Info_TypeDef *KF){
 	}
 
   /**
-   * @brief K = \frac {P¡¤minus¡¤HT}{H¡¤Pminus¡¤HT + V¡¤R¡¤VT}
+   * @brief K = \frac {PÂ·minusÂ·HT}{HÂ·PminusÂ·HT + VÂ·RÂ·VT}
    *          = [  0,  1,  2,
    *               3,  4,  5,
    *               6,  7,  8,
@@ -350,7 +355,7 @@ static void QuaternionEKF_xhat_Update(KalmanFilter_Info_TypeDef *KF){
     }
   }
 
-  /* Cache_Vector[0] = K(k)¡¤(z(k) - H¡¤xhat'(k)) */
+  /* Cache_Vector[0] = K(k)Â·(z(k) - HÂ·xhat'(k)) */
   KF->Mat.Cache_Vector[0].numRows = KF->Mat.K.numRows;
   KF->Mat.Cache_Vector[0].numCols = 1;
   KF->MatStatus = Matrix_Multiply(&KF->Mat.K, &KF->Mat.Cache_Vector[1], &KF->Mat.Cache_Vector[0]);

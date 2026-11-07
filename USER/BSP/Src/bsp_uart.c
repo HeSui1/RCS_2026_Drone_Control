@@ -14,7 +14,7 @@
 
 #include "bsp_uart.h"
 #include "usart.h"
-#include "Remote_Control_COD.h"
+#include "DR16.h"
 #include "Referee_System.h"
 #include "VT03.h"
 #include "cmsis_os.h"
@@ -27,6 +27,7 @@
 #define PID_AUTOTUNE_RX_DMA_BUF_LEN 128U
 #define PID_AUTOTUNE_RX_BUF_LEN 96U
 #define UART_DMA_DISABLE_WAIT_MAX 10000U
+/* 裁判接收超时与恢复间隔属于链路策略，升级收发频率时一起核对。 */
 #define REFEREE_UART_RX_TIMEOUT_MS 300U
 #define VT03_UART_RX_TIMEOUT_MS 120U
 #define UART_RECOVER_MIN_INTERVAL_MS 100U
@@ -38,9 +39,10 @@ static volatile uint8_t g_referee_rebuild_pending = 0U;
 static volatile uint8_t g_referee_recovered_event = 0U;
 
 /**
- * @brief ����ϵͳ���ݷ��ͺ��� (������Ĺ���)
- * @param send   Ҫ���͵������׵�ַ
- * @param tx_len ���ͳ���
+ * @brief 裁判完整帧发送出口：按命令限流后通过 USART1 阻塞发送。
+ * @param send 已完成协议打包和 CRC 的数据首地址。
+ * @param tx_len 完整帧字节数。
+ * @note 限流直接丢弃本次提交，不排队、不重试，也不向上层返回发送结果。
  */
 void RefereeSend(uint8_t *send, uint16_t tx_len)
 {
@@ -64,11 +66,11 @@ void RefereeSend(uint8_t *send, uint16_t tx_len)
 		sub_cmd_id = (uint16_t)((send[8] << 8) | send[7]);
 	}
 
-	/* Protocol-aware throttle to avoid global blocking delay. */
+	/* 限流参数是当前实现策略，不代表未来赛季标准；更换协议时核对官方限制。 */
 	if (cmd_id == 0x0301U)
 	{
 		(void)sub_cmd_id;
-		min_interval_ms = 33U; /* 30Hz upper bound */
+		min_interval_ms = 33U; /* 当前 UI 共用这一间隔，约每秒 30 次提交。 */
 	}
 	else if (cmd_id == 0x0310U)
 	{
@@ -117,7 +119,7 @@ void RefereeSend(uint8_t *send, uint16_t tx_len)
 		last_tx_other_ms = now_ms;
 	}
 
-	/* Cache latest outgoing frame bytes for debugger watch window. */
+	/* 缓存通过限流的最近帧前缀供调试；此时尚未确认串口发送成功。 */
 	g_referee_ui_debug.last_tx_cmd_id = cmd_id;
 	g_referee_ui_debug.last_tx_sub_cmd_id = sub_cmd_id;
 	g_referee_ui_debug.last_tx_len = tx_len;
@@ -471,7 +473,7 @@ const USART_PID_AutoTune_State_t *USART_PID_AutoTune_GetState(void)
     return &g_pid_autotune_state;
 }
 
-static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
+static void DR16_UART_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
 
 static void USER_USART2_RxHandler(UART_HandleTypeDef *huart,uint16_t Size);
 
@@ -500,11 +502,12 @@ void BSP_USART_Init(void){
     g_referee_rebuild_pending = 0U;
     g_referee_recovered_event = 0U;
 
+	/* USART1 作为裁判接口；双缓冲容量、DMA 计数和缓存维护长度须配套修改。 */
 	USART_RxDMA_MultiBuffer_Init(&huart1,(uint32_t *)Referee_System_Info_MultiRx_Buf[0],(uint32_t *)Referee_System_Info_MultiRx_Buf[1],REFEREE_RXFRAME_LENGTH);
 	
 	USART_RxDMA_MultiBuffer_Init(&huart7, (uint32_t *)VT03_MultiRx_Buf[0], (uint32_t *)VT03_MultiRx_Buf[1], VT03_RX_BUF_NUM);
 	
-	USART_RxDMA_MultiBuffer_Init(&huart5,(uint32_t *)SBUS_MultiRx_Buf[0],(uint32_t *)SBUS_MultiRx_Buf[1],SBUS_RX_BUF_NUM);
+	USART_RxDMA_MultiBuffer_Init(&huart5,(uint32_t *)DR16_RxDMABuffer[0],(uint32_t *)DR16_RxDMABuffer[1],DR16_RX_FRAME_LEN);
 
 	USART_RxDMA_MultiBuffer_Init(&huart10,
 	                             (uint32_t *)PID_AutoTune_MultiRx_Buf[0],
@@ -537,6 +540,7 @@ static uint8_t USART_RxDMA_DisableAndWait(UART_HandleTypeDef *huart)
     return 1U;
 }
 
+/* 记录原始接收活动，不代表帧 CRC 正确；恢复后首次收到数据再请求 UI 重建。 */
 static void USART_RxLink_Update(UART_HandleTypeDef *huart)
 {
     uint32_t now_ms = HAL_GetTick();
@@ -590,6 +594,7 @@ static void USART_RxDMA_Recover(UART_HandleTypeDef *huart)
         g_bsp_uart_comm_state.referee_last_recover_tick_ms = now_ms;
         g_bsp_uart_comm_state.referee_recover_count++;
         g_bsp_uart_comm_state.referee_rx_online = 0U;
+        /* 先恢复 DMA 接收，等待下一次数据到达，不在此处直接发送界面。 */
         g_referee_rebuild_pending = 1U;
         USART_RxDMA_MultiBuffer_Init(&huart1,
                                      (uint32_t *)Referee_System_Info_MultiRx_Buf[0],
@@ -609,9 +614,9 @@ static void USART_RxDMA_Recover(UART_HandleTypeDef *huart)
     else if (huart == &huart5)
     {
         USART_RxDMA_MultiBuffer_Init(&huart5,
-                                     (uint32_t *)SBUS_MultiRx_Buf[0],
-                                     (uint32_t *)SBUS_MultiRx_Buf[1],
-                                     SBUS_RX_BUF_NUM);
+                                     (uint32_t *)DR16_RxDMABuffer[0],
+                                     (uint32_t *)DR16_RxDMABuffer[1],
+                                     DR16_RX_FRAME_LEN);
     }
     else if (huart == &huart10)
     {
@@ -682,72 +687,36 @@ static void USART_RxDMA_MultiBuffer_Init(UART_HandleTypeDef *huart, uint32_t *Ds
 
 
 
-/**
-  * @brief  USER USART5 Reception Event Callback.(SBUS remote_ctrl)
-  * @param  huart UART handle
-  * @param  Size  Number of data available in application reception buffer (indicates a position in
-  *               reception buffer until which, data are available)
-  * @retval None
-  */
-static void USER_USART5_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
+/* UART5/DR16：满帧后CT已自动切换，读取相反缓冲；短帧丢弃并重新对齐。 */
+static void DR16_UART_RxHandler(UART_HandleTypeDef *huart,uint16_t Size)
+{
+    if (USART_RxDMA_DisableAndWait(huart) == 0U)
+    {
+        USART_RxDMA_Recover(huart);
+        return;
+    }
 
-    /* Current memory buffer used is Memory 0 */
-			if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
-			{
-					/* Disable DMA */
-                    if (USART_RxDMA_DisableAndWait(huart) == 0U)
-                    {
-                        USART_RxDMA_Recover(huart);
-                        return;
-                    }
-					
-					/* Switch Memory 0 to Memory 1*/
-					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR |= DMA_SxCR_CT;
-					
-				  /* Reset the receive count */
-					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM);
-
-				  /* Juge whether size is equal to the length of the received data */
-					if(Size == SBUS_RX_BUF_NUM)
-					{
-						
-						SCB_InvalidateDCache_by_Addr((uint32_t *)SBUS_MultiRx_Buf[0], 32);
-						/* Memory 0 data update to remote_ctrl*/
-						SBUS_TO_RC(SBUS_MultiRx_Buf[0],&remote_ctrl);
-					
-					}
-                    __HAL_DMA_ENABLE(huart->hdmarx);
-					
-			}
-			/* Current memory buffer used is Memory 1 */
-			else{
-					/* Disable DMA */
-                    if (USART_RxDMA_DisableAndWait(huart) == 0U)
-                    {
-                        USART_RxDMA_Recover(huart);
-                        return;
-                    }
-				 
-				  /* Switch Memory 1 to Memory 0*/
-					((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR &= ~(DMA_SxCR_CT);
-				
-					/* Reset the receive count */
-					__HAL_DMA_SET_COUNTER(huart->hdmarx,SBUS_RX_BUF_NUM);
-
-					if(Size == SBUS_RX_BUF_NUM)
-					{
-						SCB_InvalidateDCache_by_Addr((uint32_t *)SBUS_MultiRx_Buf[1], 32);
-						/* Memory 1 to data update to remote_ctrl*/
-						SBUS_TO_RC(SBUS_MultiRx_Buf[1],&remote_ctrl);
-					}
-                    __HAL_DMA_ENABLE(huart->hdmarx);
-					
-			}
-			
+    DMA_Stream_TypeDef *stream = (DMA_Stream_TypeDef *)huart->hdmarx->Instance;
+    uint32_t current = (stream->CR & DMA_SxCR_CT) ? 1U : 0U;
+    uint32_t received = (Size == DR16_RX_FRAME_LEN) ? (current ^ 1U) : current;
+    if (Size == DR16_RX_FRAME_LEN)
+    {
+        SCB_InvalidateDCache_by_Addr((uint32_t *)DR16_RxDMABuffer[received],
+                                   DR16_RX_BUFFER_SIZE);
+    }
+    else
+    {
+        /* 未收满时没有自动切换，主动换缓冲丢弃当前片段，不作为有效帧提交。 */
+        stream->CR ^= DMA_SxCR_CT;
+    }
+    DR16_ParseFrame(DR16_RxDMABuffer[received], Size);
+    __HAL_DMA_SET_COUNTER(huart->hdmarx, DR16_RX_FRAME_LEN);
+    __HAL_DMA_ENABLE(huart->hdmarx);
 }
 
 
 
+/* 裁判 DMA 接收入口：处理已完成缓冲、维护 DCache，再把实际字节数交给解析器。 */
 static void USER_USART1_RxHandler(UART_HandleTypeDef *huart,uint16_t Size){
   uint8_t *rx_buf;
   if(((((DMA_Stream_TypeDef  *)huart->hdmarx->Instance)->CR) & DMA_SxCR_CT ) == RESET)
@@ -919,7 +888,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,uint16_t Size)
 {
 	 if(huart == &huart5){
 	
-		  USER_USART5_RxHandler(huart,Size);
+		  DR16_UART_RxHandler(huart,Size);
 			
 	 } 
 	 
@@ -957,6 +926,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     USART_RxDMA_Recover(huart);
 }
 
+/* Detect_Task 周期调用；这里只判断接收超时并恢复 DMA，不检查裁判载荷含义。 */
 void BSP_UART_CommMonitor(void)
 {
     uint32_t now_ms = HAL_GetTick();

@@ -15,26 +15,26 @@
 #include "Control_Task.h"
 #include "cmsis_os.h"
 #include "bsp_uart.h"
-#include "Remote_Control_COD.h"
 #include "VT03.h"
 //#include "PID.h"
 //#include "Motor.h"
 #include "message_center.h"
-#include "general_def.h"
+#include "math_utils.h"
 #include "dji_motor.h"
 #include "bsp_dwt.h"
 #include "INS_Task.h"
 #include "robot_def.h"
-#include "Config.h"
+#include "gimbal.h"
+#include "shoot.h"
+#include "chassis.h"
 #include "MiniPC.h"
+#include <math.h>
+#include <string.h>
 
 #include "ws2812b.h"
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
-#define PTICH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
-#define GIMBAL_PITCH_MAX_RAD (22.0f * DegreesToRadians)
-#define GIMBAL_PITCH_MIN_RAD (-18.0f * DegreesToRadians)
 #define VT03_RC_GIMBAL_STEP_RAD (0.0002f * DegreesToRadians)
 #define VT03_MOUSE_GIMBAL_STEP_RAD (0.005f * DegreesToRadians)
 #define CONTROL_TASK_PERIOD_S 0.005f
@@ -67,9 +67,6 @@ static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
 //static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
 
 
-//static Vision_Recv_s *vision_recv_data; // 视觉接收数据指针,初始化时返回
-// static Vision_Send_s vision_send_data;  // 视觉发送数据
-
 static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
  Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
@@ -91,7 +88,6 @@ void RobotCMDInit()
 {
 
 
-//    vision_recv_data = VisionInit(&huart1); // 视觉通信串口
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
@@ -730,5 +726,3 @@ void Control_Task(void const * argument)
 	     osDelayUntil(&PreviousWakeTime, TaskPeriod);
   }
 }
-
-

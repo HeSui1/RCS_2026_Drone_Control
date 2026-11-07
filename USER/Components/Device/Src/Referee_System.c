@@ -1,8 +1,8 @@
 /* USER CODE BEGIN Header */
 /**
   ******************************************************************************
-  * @file           : Referee_System_Info.c
-  * @brief          : Referee_System_Info interfaces functions 
+  * @file           : Referee_System.c
+  * @brief          : 裁判数据接收组件：帧校验、命令分发与字段解析。
   * @author         : GrassFan Wang
   * @date           : 2025/1/22
   * @version        : v1.0
@@ -19,7 +19,7 @@
 
 /* Exported variables ---------------------------------------------------------*/
 /**
- * @brief Referee_System_Info_RxDMA MultiBuffer
+ * @brief USART1 的 DMA 双缓冲，放在 AXI SRAM 并按 32 字节对齐以配合缓存维护。
  */
 __attribute__((section (".AXI_SRAM"), aligned(32))) uint8_t Referee_System_Info_MultiRx_Buf[2][160];
 
@@ -27,7 +27,7 @@ __attribute__((section (".AXI_SRAM"), aligned(32))) uint8_t Referee_System_Info_
 
 
 /**
- * @brief Referee structure variable
+ * @brief 裁判接收结果的共享实例；UI 应用读取 robot_status.robot_id 进行寻址。
  */
 Referee_System_Info_TypeDef Referee_System_Info;
 /* Private function prototypes -----------------------------------------------*/
@@ -42,9 +42,10 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 Referee_Debug_Info_t g_referee_debug_info;
 
 /**
-  * @brief  Check if the referee system receives data correctly 
-  * @param  *Buff: pointer to a array that contains the information of the received message
-  * @retval none
+  * @brief 校验当前接收块内的完整裁判帧，校验通过后再按命令更新结果。
+  * @param Buff DMA 接收块，只读；由 BSP 在缓存失效处理后传入。
+  * @param rx_len 本次实际接收长度，不是固定缓冲区容量。
+  * @note 当前不保存跨回调的半帧，遇到错误帧头或头 CRC 错误会结束本块解析。
   */
 void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len)
 {
@@ -84,6 +85,7 @@ void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len)
     }
     g_referee_debug_info.crc8_ok_count++;
 
+    /* 帧头长度字段仅表示数据段，完整帧还包含帧头、命令码和尾 CRC16。 */
     data_len_field = (uint16_t)((Buff[Referee_System_Info.Index + 2] << 8) |
                                  Buff[Referee_System_Info.Index + 1]);
     frame_len = (uint16_t)(data_len_field + FrameHeader_Length + CMDID_Length + CRC16_Length);
@@ -119,10 +121,11 @@ void Referee_System_Frame_Update(const uint8_t *Buff, uint16_t rx_len)
 }
 
 /**
-  * @brief  Update the referee system data 
-  * @param  *Buff: pointer to a array that contains the information of the received message
-  * @param  *Referee_System_Info pointer to a array that contains the information of Referee_System
-  * @retval None
+  * @brief 按命令码解析有效载荷，不处理 UI 布局或业务模式。
+  * @param Buff 已通过整帧 CRC16 校验的接收块。
+  * @param Referee_System_Info Index 指向当前帧，DataLength 为完整帧长度。
+  * @note 升级协议须同步修改头文件类型、命令码和此处偏移；CRC 正确不代表字段布局正确。
+  *       旧固定字段分支尚未逐项检查最小载荷长度，新增/升级分支应补齐长度校验。
   */
 static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_TypeDef *Referee_System_Info)
 {
@@ -154,6 +157,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 
 	#ifdef GAME_ROBOTHP_ID
     case GAME_ROBOTHP_ID:
+        /* 阵容变更时同时核对血量字段顺序、保留位和总长度，不能只改成员名称。 */
 				Referee_System_Info->game_robot_HP.ally_1_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length]);
 				Referee_System_Info->game_robot_HP.ally_2_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 2]);
 				Referee_System_Info->game_robot_HP.ally_3_robot_HP = bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4]);
@@ -188,6 +192,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 
 #ifdef ROBOT_STATUS_ID
     case ROBOT_STATUS_ID:
+        /* 保留裁判原始身份；身份到客户端的映射由 Referee_Task 完成。 */
 		    Referee_System_Info->robot_status.robot_id  = 	 Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length];
 		    Referee_System_Info->robot_status.robot_level =  Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 1];
 		    Referee_System_Info->robot_status.current_HP =   bit8TObit16(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 2]);
@@ -270,6 +275,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 
 #ifdef GROUND_ROBOT_POSITION_ID
     case GROUND_ROBOT_POSITION_ID:
+        /* 角色对应位置和固定字节偏移相关，机器人合并可能改变整段布局。 */
       Referee_System_Info->ground_robot_position.hero_x       = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length]);
       Referee_System_Info->ground_robot_position.hero_y       = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 4]);
       Referee_System_Info->ground_robot_position.engineer_x   = bit8TOfloat32(&Buff[Referee_System_Info->Index + FrameHeader_Length + CMDID_Length + 8]);
@@ -306,6 +312,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 #ifdef INTERACTIVE_DATA_ID
     case INTERACTIVE_DATA_ID:
     {
+      /* 交互数据前六字节是子命令、发送方和接收方，剩余部分限长保存。 */
       uint16_t interaction_data_len;
       uint16_t user_len;
       if (payload_len < 6U)
@@ -330,6 +337,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 
 #ifdef CUSTOM_CONTROLLER_ID
     case CUSTOM_CONTROLLER_ID:
+      /* 直接拷贝结构的分支依赖紧凑布局；改字段时同步检查 sizeof 和协议字节序。 */
       memset(&Referee_System_Info->custom_controller_data, 0, sizeof(custom_robot_data_t));
       copy_len = (payload_len < sizeof(custom_robot_data_t)) ? payload_len : sizeof(custom_robot_data_t);
       memcpy(&Referee_System_Info->custom_controller_data, payload, copy_len);
@@ -411,7 +419,7 @@ static void Referee_System_Info_Update(const uint8_t *Buff,Referee_System_Info_T
 }
 
 /**
- * @brief  transform the bit8 to bit32
+ * @brief 将四个低字节在前的协议字节还原为 32 位整数，依赖目标为小端。
 */
 static uint32_t bit8TObit32(uint8_t change_info[4])
 {
@@ -429,6 +437,7 @@ static uint32_t bit8TObit32(uint8_t change_info[4])
 	return u32val.bit32;
 }
 //------------------------------------------------------------------------------
+/* 八字节时间戳解码，同样沿用目标小端内存布局。 */
 static uint64_t bit8TObit64(uint8_t change_info[8]){
  	union
 	{
@@ -449,7 +458,7 @@ static uint64_t bit8TObit64(uint8_t change_info[8]){
 }
 
 /**
- * @brief  transform the bit8 to float32
+ * @brief 将四个协议字节还原为 float，依赖目标小端及 IEEE 754 单精度表示。
 */
 static float bit8TOfloat32(uint8_t change_info[4])
 {
@@ -469,7 +478,7 @@ static float bit8TOfloat32(uint8_t change_info[4])
 //------------------------------------------------------------------------------
 
 /**
- * @brief  transform the bit32 to bit8
+ * @brief 读取 32 位整数中的指定字节，旧辅助接口当前没有有效调用。
 */
 static uint8_t bit32TObit8(uint8_t Index_need,uint32_t bit32)
 {
@@ -486,7 +495,7 @@ static uint8_t bit32TObit8(uint8_t Index_need,uint32_t bit32)
 //------------------------------------------------------------------------------
 
 /**
- * @brief  transform the bit8 to bit16
+ * @brief 将两个低字节在前的协议字节还原为 16 位整数。
 */
 static int16_t bit8TObit16(uint8_t change_info[2])
 {
@@ -504,7 +513,7 @@ static int16_t bit8TObit16(uint8_t change_info[2])
 //------------------------------------------------------------------------------
 
 /**
- * @brief  transform the bit16 to bit8
+ * @brief 读取 16 位整数中的指定字节，旧辅助接口当前没有有效调用。
 */
 static uint8_t bit16TObit8(uint8_t Index_need,int16_t bit16)
 {
@@ -519,6 +528,7 @@ static uint8_t bit16TObit8(uint8_t Index_need,int16_t bit16)
 }
 //------------------------------------------------------------------------------
 
+/* 返回校验统计用于诊断；该统计不代表 UI 下行发送或客户端显示成功。 */
 const Referee_Debug_Info_t *Referee_System_GetDebugInfo(void)
 {
   return &g_referee_debug_info;

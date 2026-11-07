@@ -5,6 +5,9 @@
  * @brief  PID控制器定义
  * @version beta
  * @date 2022-11-01
+ * @note 本实现随模块化上层移植保留，当前服务电机闭环和 UART 调参。
+ *       稳定底层原有的 Controller/PID.c 继续用于 INS 温控；两套实现独立且均有学习价值，
+ *       目前不合并、不改变公式或参数，时间步长与按次离散参数不能直接互换。
  *
  * @copyrightCopyright (c) 2022 HNU YueLu EC all rights reserved
  */

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # 1. 项目与基础配置
 # =========================================================
 # 设置项目名称
-set(CMAKE_PROJECT_NAME COD_H7_Template)
+set(CMAKE_PROJECT_NAME RCS_H7)
 project(${CMAKE_PROJECT_NAME} C ASM) # 显式声明支持 C 和 ASM
 
 # 设置 C 标准
@@ -49,8 +49,8 @@ add_executable(${CMAKE_PROJECT_NAME}
 # 添加 CubeMX 生成的源码 (此时它会继承上面的编译器参数)
 add_subdirectory(cmake/stm32cubemx)
 
-# 自动搜索用户源文件
-file(GLOB_RECURSE SOURCES
+# 自动搜索用户源文件，增删源文件时自动更新构建列表
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
         "USER/BSP/Src/*.c"
         "USER/Components/Device/Src/*.c"
         "USER/Components/Algorithm/Src/*.c"
@@ -59,6 +59,7 @@ file(GLOB_RECURSE SOURCES
         "USER/Application/Task/Src/*.c"
         "USER/Application/Task/shoot/*.c"
         "USER/Application/Task/gimbal/*.c"
+        "USER/Application/Task/chassis/*.c"
 )
 
 # 添加源文件到工程
@@ -73,6 +74,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         USER/Application/Task/Inc
         USER/Application/Task/shoot
         USER/Application/Task/gimbal
+        USER/Application/Task/chassis
         USER/BSP/Inc
         Middlewares/ST/STM32_USB_Device_Library/Core/Inc
 )

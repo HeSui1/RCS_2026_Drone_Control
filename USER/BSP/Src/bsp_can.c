@@ -16,63 +16,63 @@
 #include "fdcan.h"
 #include "bsp_can.h"
 #include "Motor.h"
-#include "Remote_Control_COD.h"
 #include "stdlib.h"
+#include <string.h>
 //#include "memory.h"
 #include "bsp_dwt.h"
-// ÆÁ±Î bsp_log£¬±£ÁôÔ­´úÂë½á¹¹
+// å±è”½ bsp_logï¼Œä¿ç•™åŸä»£ç ç»“æ„
 #define LOGINFO(fmt, ...)
 #define LOGWARNING(fmt, ...)
 #define LOGERROR(fmt, ...)
 
-/* CANÊµÀı´æ´¢³Ø */
+/* CANå®ä¾‹å­˜å‚¨æ±  */
 static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
-static uint8_t idx = 0; // È«¾ÖCANÊµÀıË÷Òı
+static uint8_t idx = 0; // å…¨å±€CANå®ä¾‹ç´¢å¼•
 
-/* ¹ıÂËÆ÷Ë÷Òı¹ÜÀí (H7×¨ÓÃ) */
-// FDCAN1/2/3 ·Ö±ğÎ¬»¤×Ô¼ºµÄ¹ıÂËÆ÷Ë÷Òı£¬´Ó0¿ªÊ¼
+/* è¿‡æ»¤å™¨ç´¢å¼•ç®¡ç† (H7ä¸“ç”¨) */
+// FDCAN1/2/3 åˆ†åˆ«ç»´æŠ¤è‡ªå·±çš„è¿‡æ»¤å™¨ç´¢å¼•ï¼Œä»0å¼€å§‹
 static uint32_t can1_filter_idx = 0;
 static uint32_t can2_filter_idx = 0;
 static uint32_t can3_filter_idx = 0;
 
-/* ---------------- ¸¨Öúº¯Êı£ºDLC×ª»» ---------------- */
-// H7µÄDataLengthÊÇÃ¶¾ÙÖµ(0x00080000)£¬ĞèÒªºÍÕûÊı(8)»¥Ïà×ª»»
+/* ---------------- è¾…åŠ©å‡½æ•°ï¼šDLCè½¬æ¢ ---------------- */
+// H7çš„DataLengthæ˜¯æšä¸¾å€¼(0x00080000)ï¼Œéœ€è¦å’Œæ•´æ•°(8)äº’ç›¸è½¬æ¢
 
 static uint32_t DLC_Bytes_To_Enum(uint8_t bytes) {
-    if (bytes <= 8) return (bytes << 16); // FDCAN_DLC_BYTES_0 ~ 8 µÄ¹æÂÉ
-    // ¶ÔÓÚ >8 µÄÇé¿ö (FDCAN)£¬ÔİÊ±Ö»´¦Àí³£ÓÃÖµ£¬DJIµç»úÒ»°ãÖ»ÓÃ8
+    if (bytes <= 8) return (bytes << 16); // FDCAN_DLC_BYTES_0 ~ 8 çš„è§„å¾‹
+    // å¯¹äº >8 çš„æƒ…å†µ (FDCAN)ï¼Œæš‚æ—¶åªå¤„ç†å¸¸ç”¨å€¼ï¼ŒDJIç”µæœºä¸€èˆ¬åªç”¨8
     return FDCAN_DLC_BYTES_8;
 }
 
 static uint8_t DLC_Enum_To_Bytes(uint32_t dlc_enum) {
     if (dlc_enum <= FDCAN_DLC_BYTES_8) return (dlc_enum >> 16);
-    return 8; // Ä¬ÈÏ·µ»Ø8
+    return 8; // é»˜è®¤è¿”å›8
 }
 
-/* ---------------- ÄÚ²¿º¯Êı ---------------- */
+/* ---------------- å†…éƒ¨å‡½æ•° ---------------- */
 
 /**
- * @brief Ìí¼Ó¹ıÂËÆ÷ (H7 RAMÄ£Ê½)
- * ±£ÁôÁËÔ­×÷ÕßµÄ¸ºÔØ¾ùºâË¼Ïë£ºÆæÊıID½øFIFO0£¬Å¼ÊıID½øFIFO1
+ * @brief æ·»åŠ è¿‡æ»¤å™¨ (H7 RAMæ¨¡å¼)
+ * ä¿ç•™äº†åŸä½œè€…çš„è´Ÿè½½å‡è¡¡æ€æƒ³ï¼šå¥‡æ•°IDè¿›FIFO0ï¼Œå¶æ•°IDè¿›FIFO1
  */
 static void CANAddFilter(CANInstance *_instance)
 {
     FDCAN_FilterTypeDef sFilterConfig;
 
     sFilterConfig.IdType = FDCAN_STANDARD_ID;
-    sFilterConfig.FilterType = FDCAN_FILTER_MASK; // ÑÚÂëÄ£Ê½
-    sFilterConfig.FilterID1 =  0x00000000;//_instance->rx_id;   // ±ØĞëÆ¥ÅäµÄID
-    sFilterConfig.FilterID2 =  0x00000000;//0x7FF;              // ÑÚÂëÈ«1£¬±íÊ¾¾«È·Æ¥Åä
+    sFilterConfig.FilterType = FDCAN_FILTER_MASK; // æ©ç æ¨¡å¼
+    sFilterConfig.FilterID1 =  0x00000000;//_instance->rx_id;   // å¿…é¡»åŒ¹é…çš„ID
+    sFilterConfig.FilterID2 =  0x00000000;//0x7FF;              // æ©ç å…¨1ï¼Œè¡¨ç¤ºç²¾ç¡®åŒ¹é…
 
-    // ¸ºÔØ¾ùºâ²ßÂÔ£ºÅ¼ÊıID -> FIFO1, ÆæÊıID -> FIFO0 (ÓëÔ­´úÂë±£³ÖÂß¼­Ò»ÖÂ)
-    // ×¢Òâ£ºCubeMXÀï±ØĞë¿ªÆôÁ½¸öFIFOµÄÖĞ¶Ï
+    // è´Ÿè½½å‡è¡¡ç­–ç•¥ï¼šå¶æ•°ID -> FIFO1, å¥‡æ•°ID -> FIFO0 (ä¸åŸä»£ç ä¿æŒé€»è¾‘ä¸€è‡´)
+    // æ³¨æ„ï¼šCubeMXé‡Œå¿…é¡»å¼€å¯ä¸¤ä¸ªFIFOçš„ä¸­æ–­
     if (_instance->rx_id & 1) {
         sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
     } else {
         sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO1;
     }
 
-    // ·ÖÅä¹ıÂËÆ÷Ë÷Òı
+    // åˆ†é…è¿‡æ»¤å™¨ç´¢å¼•
     if (_instance->can_handle == &hfdcan1) {
         sFilterConfig.FilterIndex = can1_filter_idx++;
     } else if (_instance->can_handle == &hfdcan2) {
@@ -81,15 +81,15 @@ static void CANAddFilter(CANInstance *_instance)
         sFilterConfig.FilterIndex = can3_filter_idx++;
     }
 
-    // Ğ´ÈëÓ²¼ş
+    // å†™å…¥ç¡¬ä»¶
     HAL_FDCAN_ConfigFilter(_instance->can_handle, &sFilterConfig);
-    // ÅäÖÃÈ«¾Ö¹ıÂË£º¾ÜÊÕ·ÇÆ¥ÅäÖ¡
+    // é…ç½®å…¨å±€è¿‡æ»¤ï¼šæ‹’æ”¶éåŒ¹é…å¸§
     HAL_FDCAN_ConfigGlobalFilter(_instance->can_handle, FDCAN_REJECT, FDCAN_REJECT, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
 }
 
 void CANServiceInit()
 {
-    // Æô¶¯ËùÓĞCAN²¢¿ªÆôÖĞ¶Ï
+    // å¯åŠ¨æ‰€æœ‰CANå¹¶å¼€å¯ä¸­æ–­
     HAL_FDCAN_Start(&hfdcan1);
     HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
     HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO1_NEW_MESSAGE, 0);
@@ -103,35 +103,35 @@ void CANServiceInit()
     HAL_FDCAN_ActivateNotification(&hfdcan3, FDCAN_IT_RX_FIFO1_NEW_MESSAGE, 0);
 }
 
-/* ---------------- Íâ²¿½Ó¿Ú ---------------- */
+/* ---------------- å¤–éƒ¨æ¥å£ ---------------- */
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
 {
     // if (!idx) {
-    //     CANServiceInit(); // µÚÒ»´Î×¢²áÊ±Æô¶¯Ó²¼ş
+    //     CANServiceInit(); // ç¬¬ä¸€æ¬¡æ³¨å†Œæ—¶å¯åŠ¨ç¡¬ä»¶
     // }
     if (idx >= CAN_MX_REGISTER_CNT) {
-        while (1); // ´íÎó£º³¬¹ı×î´óÊµÀıÊı
+        while (1); // é”™è¯¯ï¼šè¶…è¿‡æœ€å¤§å®ä¾‹æ•°
     }
 
-    // ²éÖØÂß¼­±£Áô
+    // æŸ¥é‡é€»è¾‘ä¿ç•™
     for (size_t i = 0; i < idx; i++) {
         if (can_instance[i]->rx_id == config->rx_id && can_instance[i]->can_handle == config->can_handle) {
-            while (1); // ´íÎó£ºID³åÍ»
+            while (1); // é”™è¯¯ï¼šIDå†²çª
         }
     }
 
     CANInstance *instance = (CANInstance *)malloc(sizeof(CANInstance));
     memset(instance, 0, sizeof(CANInstance));
 
-    // ÅäÖÃ·¢ËÍÍ· (Ä¬ÈÏ Classic CAN)
+    // é…ç½®å‘é€å¤´ (é»˜è®¤ Classic CAN)
     instance->txconf.Identifier = config->tx_id;
     instance->txconf.IdType = FDCAN_STANDARD_ID;
     instance->txconf.TxFrameType = FDCAN_DATA_FRAME;
-    instance->txconf.DataLength = FDCAN_DLC_BYTES_8; // Ä¬ÈÏ8×Ö½Ú
+    instance->txconf.DataLength = FDCAN_DLC_BYTES_8; // é»˜è®¤8å­—èŠ‚
     instance->txconf.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-    instance->txconf.BitRateSwitch = FDCAN_BRS_OFF;  // ¹Ø±ÕBRS
-    instance->txconf.FDFormat = FDCAN_CLASSIC_CAN;   // ¾­µäÄ£Ê½
+    instance->txconf.BitRateSwitch = FDCAN_BRS_OFF;  // å…³é—­BRS
+    instance->txconf.FDFormat = FDCAN_CLASSIC_CAN;   // ç»å…¸æ¨¡å¼
     instance->txconf.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
     instance->txconf.MessageMarker = 0;
 
@@ -149,60 +149,60 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
 
 uint8_t CANTransmit(CANInstance *_instance, float timeout)
 {
-    // H7 FDCAN ·¢ËÍÂß¼­£ºÖ±½ÓĞ´Èë Tx FIFO£¬·Ç×èÈû
-    // ÎÒÃÇÅäÖÃÁË 32 Éî¶ÈµÄ Tx FIFO£¬ºÜÄÑ·¢Âú£¬ËùÒÔÕâÀï²»½øĞĞ while ËÀµÈ£¬Ìá¸ßÊµÊ±ĞÔ
+    // H7 FDCAN å‘é€é€»è¾‘ï¼šç›´æ¥å†™å…¥ Tx FIFOï¼Œéé˜»å¡
+    // æˆ‘ä»¬é…ç½®äº† 32 æ·±åº¦çš„ Tx FIFOï¼Œå¾ˆéš¾å‘æ»¡ï¼Œæ‰€ä»¥è¿™é‡Œä¸è¿›è¡Œ while æ­»ç­‰ï¼Œæé«˜å®æ—¶æ€§
 
-    // Èç¹ûĞèÒª·¢ËÍ³¤¶È·Ç8×Ö½Ú£¬ĞèÒªÔÚÕâÀï¸üĞÂ DataLength
-    // Ä¬ÈÏÎª8£¬DJIµç»ú²»ĞèÒª¸Ä¶¯
+    // å¦‚æœéœ€è¦å‘é€é•¿åº¦é8å­—èŠ‚ï¼Œéœ€è¦åœ¨è¿™é‡Œæ›´æ–° DataLength
+    // é»˜è®¤ä¸º8ï¼ŒDJIç”µæœºä¸éœ€è¦æ”¹åŠ¨
 
 	uint32_t free_level = HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle);
 	
     if (HAL_FDCAN_AddMessageToTxFifoQ(_instance->can_handle, &_instance->txconf, _instance->tx_buff) != HAL_OK)
     {
-        // ·¢ËÍÊ§°Ü (FIFOÂú)
+        // å‘é€å¤±è´¥ (FIFOæ»¡)
         return 0;
     }
     return 1;
 }
 
-/* ---------------- »Øµ÷º¯Êı ---------------- */
+/* ---------------- å›è°ƒå‡½æ•° ---------------- */
 
 /**
- * @brief Í³Ò»´¦Àí½ÓÊÕ FIFO µÄÊı¾İ
+ * @brief ç»Ÿä¸€å¤„ç†æ¥æ”¶ FIFO çš„æ•°æ®
  */
 static void CANFIFOxCallback(FDCAN_HandleTypeDef *_hcan, uint32_t fifox)
 {
     FDCAN_RxHeaderTypeDef rxconf;
-    uint8_t can_rx_buff[64]; // Ê¹ÓÃ¾Ö²¿»º´æ£¬×î´ó64×Ö½Ú
+    uint8_t can_rx_buff[64]; // ä½¿ç”¨å±€éƒ¨ç¼“å­˜ï¼Œæœ€å¤§64å­—èŠ‚
 
-    // Ñ­»·¶ÁÈ¡Ö±µ½FIFOÎª¿Õ
+    // å¾ªç¯è¯»å–ç›´åˆ°FIFOä¸ºç©º
     while (HAL_FDCAN_GetRxFifoFillLevel(_hcan, fifox) > 0)
     {
         if (HAL_FDCAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff) == HAL_OK)
         {
-            // Èí¼şÂ·ÓÉ£º±éÀú²éÕÒÆ¥ÅäµÄÊµÀı
+            // è½¯ä»¶è·¯ç”±ï¼šéå†æŸ¥æ‰¾åŒ¹é…çš„å®ä¾‹
             for (size_t i = 0; i < idx; ++i)
             {
                 if (_hcan == can_instance[i]->can_handle && rxconf.Identifier == can_instance[i]->rx_id)
                 {
                     if (can_instance[i]->can_module_callback != NULL)
                     {
-                        // ×ª»»³¤¶ÈÃ¶¾ÙÎªÊµ¼Ê×Ö½ÚÊı
+                        // è½¬æ¢é•¿åº¦æšä¸¾ä¸ºå®é™…å­—èŠ‚æ•°
                         uint8_t real_len = 8 ;
                         can_instance[i]->rx_len = real_len;
-                        // ¿½±´Êı¾İ
+                        // æ‹·è´æ•°æ®
                         memcpy(can_instance[i]->rx_buff, can_rx_buff, real_len);
-                        // »Øµ÷
+                        // å›è°ƒ
                         can_instance[i]->can_module_callback(can_instance[i]);
                     }
-                    break; // ÕÒµ½ºóÌø³öÑ­»·£¬´¦ÀíÏÂÒ»Ö¡
+                    break; // æ‰¾åˆ°åè·³å‡ºå¾ªç¯ï¼Œå¤„ç†ä¸‹ä¸€å¸§
                 }
             }
         }
     }
 }
 
-/* ÖØĞ´ HAL ¿âµÄÖĞ¶Ï»Øµ÷ */
+/* é‡å†™ HAL åº“çš„ä¸­æ–­å›è°ƒ */
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {

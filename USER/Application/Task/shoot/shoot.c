@@ -4,7 +4,7 @@
 #include "dji_motor.h"
 #include "message_center.h"
 #include "bsp_dwt.h"
-#include "general_def.h"
+#include "math_utils.h"
 #include "bsp_uart.h"
 
 #include "ramp.h"

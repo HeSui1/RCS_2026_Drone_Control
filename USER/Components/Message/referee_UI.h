@@ -1,76 +1,36 @@
+/**
+ * @file referee_UI.h
+ * @brief 通用裁判 UI 组件接口，不定义无人机布局或业务状态。
+ */
 #ifndef REFEREE_UI_H
 #define REFEREE_UI_H
 
-#include "stdarg.h"
-#include "stdint.h"
-#include "referee_protocol.h"
 #include "Referee_System.h"
+#include "referee_protocol.h"
 
-#pragma pack(1) // 按1字节对齐
+/* 构造图元但不发送；调用方负责布局、状态含义、刷新频率。
+ * 输出指针须有效，name 至少有三个可读字节；文字格式化结果会截断至缓冲区容量。
+ * 保留旧线上行为：文字名称反向存储，普通图形名称按输入顺序存储。
+ */
+void RefereeUI_BuildLine(Graph_Data_t *graph, const char name[3], uint32_t operation, uint32_t layer,
+                         uint32_t color, uint32_t width, uint32_t start_x, uint32_t start_y, uint32_t end_x,
+                         uint32_t end_y);
+void RefereeUI_BuildCircle(Graph_Data_t *graph, const char name[3], uint32_t operation, uint32_t layer,
+                           uint32_t color, uint32_t width, uint32_t center_x, uint32_t center_y,
+                           uint32_t radius);
+void RefereeUI_BuildText(String_Data_t *text, const char name[3], uint32_t operation, uint32_t layer,
+                         uint32_t color, uint32_t font_size, uint32_t width, uint32_t start_x,
+                         uint32_t start_y, const char *format, ...);
 
-/* 此处的定义只与UI绘制有关 */
-typedef struct
-{
-   xFrameHeader FrameHeader;
-   uint16_t CmdID;
-   ext_student_interactive_header_data_t datahead;
-   uint8_t Delete_Operate; // 删除操作
-   uint8_t Layer;
-   uint16_t frametail;
-} UI_delete_t;
+/* 提交完整帧，不代表客户端已显示；BSP 仍可能因限流或串口错误而未送达。
+ * 发送函数只允许同一任务串行调用，内部共用静态缓冲区和序号。
+ * 图形数量仅支持协议规定的 1/2/5/7，空输入或非法数量直接返回。
+ */
+void RefereeUI_SendGraphs(const referee_id_t *address, uint8_t count, const Graph_Data_t *graphs);
+void RefereeUI_SendText(const referee_id_t *address, const String_Data_t *text);
+void RefereeUI_Delete(const referee_id_t *address, uint8_t operation, uint8_t layer);
 
-typedef struct
-{
-   xFrameHeader FrameHeader;
-   uint16_t CmdID;
-   ext_student_interactive_header_data_t datahead;
-   uint16_t frametail;
-} UI_GraphReFresh_t;
-
-typedef struct
-{
-   xFrameHeader FrameHeader;
-   uint16_t CmdID;
-   ext_student_interactive_header_data_t datahead;
-   String_Data_t String_Data;
-   uint16_t frametail;
-} UI_CharReFresh_t; // 打印字符串数据
-
-#pragma pack()
-
-void UIDelete(referee_id_t *_id, uint8_t Del_Operate, uint8_t Del_Layer);
-
-void UILineDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, uint32_t End_x, uint32_t End_y);
-
-void UIRectangleDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                     uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, uint32_t End_x, uint32_t End_y);
-
-void UICircleDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                  uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, uint32_t Graph_Radius);
-
-void UIOvalDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, uint32_t end_x, uint32_t end_y);
-
-void UIArcDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-               uint32_t Graph_StartAngle, uint32_t Graph_EndAngle, uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y,
-               uint32_t end_x, uint32_t end_y);
-
-void UIFloatDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                 uint32_t Graph_Size, uint32_t Graph_Digit, uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, int32_t Graph_Float);
-
-void UIIntDraw(Graph_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-               uint32_t Graph_Size, uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, int32_t Graph_Integer);
-
-void UICharDraw(String_Data_t *graph, char graphname[3], uint32_t Graph_Operate, uint32_t Graph_Layer, uint32_t Graph_Color,
-                uint32_t Graph_Size, uint32_t Graph_Width, uint32_t Start_x, uint32_t Start_y, char *fmt, ...);
-
-//void UIGraphRefresh(referee_id_t *_id, int cnt, ...);
-void UIGraphRefresh(referee_id_t *_id, Graph_Data_t *graph);
-void UIGraphRefreshBatch(referee_id_t *_id, Graph_Data_t *graphs, uint8_t cnt);
-
-void UICharRefresh(referee_id_t *_id, String_Data_t string_Data);
-void UISentryCommandSend(referee_id_t *_id, uint32_t command_value);
-void UIRadarCommandSend(referee_id_t *_id, uint8_t command_value);
+/* 当前保留图形与文字/删除两套序号；此接口仅用于观察后一套序号。 */
+uint8_t RefereeUI_GetTextSequence(void);
 
 #endif

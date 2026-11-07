@@ -4,9 +4,8 @@
 #include "dm_motor.h"
 #include "INS_Task.h"
 #include "message_center.h"
-#include "general_def.h"
+#include "math_utils.h"
 #include "bsp_uart.h"
-#include "Config.h"
 #include "Minipc.h"
 attitude_t *gimba_IMU_data; // 云台IMU数据
 DJIMotorInstance *yaw_motor;
@@ -119,8 +118,6 @@ static const PID_Init_Config_s gimbal_pitch_speed_pid_profiles[2] = {
     },
 };
 
-extern GimbalToVision_t gimbal_tx_data;
-
 void Update_Gimbal_To_Vision_Packet(void) {
 
     gimbal_tx_data.q[0] = gimba_IMU_data->q[0]; // w
@@ -148,7 +145,7 @@ void Update_Gimbal_To_Vision_Packet(void) {
 void GimbalInit()
 {   
     const uint8_t pid_profile = GIMBAL_PID_PROFILE_SELECT;
-    gimba_IMU_data = INS_Init(); // IMU先初始化,获取姿态数据指针赋给yaw电机的其他数据来源
+    gimba_IMU_data = INS_GetOutput(); // 仅获取稳定的反馈地址；算法初始化仍在 INS 线程中执行。
     // YAW
     Motor_Init_Config_s yaw_config = {
         .can_init_config = {
@@ -158,7 +155,7 @@ void GimbalInit()
         .controller_param_init_config = {
             .other_angle_feedback_ptr = &gimba_IMU_data->YawTotalAngle,
             // 还需要增加角速度额外反馈指针,注意方向,ins_task.md中有c板的bodyframe坐标系说明
-            .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[2],
+            .other_speed_feedback_ptr = &gimba_IMU_data->Gyro[IMU_GYRO_INDEX_YAW],
         },
         .controller_setting_init_config = {
             .angle_feedback_source = OTHER_FEED,
@@ -253,7 +250,7 @@ void GimbalTask()
 				}
         break;
 				
-    // 云台自由模式,使用编码器反馈,底盘和云台分离,仅云台旋转,一般用于调整云台姿态(英雄吊射等)/能量机关
+    // 保留自由模式名称；当前与 GYRO 分支一样使用 IMU 反馈，不是编码器反馈模式。
     case GIMBAL_FREE_MODE: // 后续删除,或加入云台追地盘的跟随模式(响应速度更快)
 			
 			  DJIMotorEnable(yaw_motor);	

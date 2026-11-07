@@ -1,5 +1,7 @@
 /**
  * @file referee_protocol.h
+ * @brief 裁判 UI 发送使用的帧头、交互头和图元格式，以及尚未统一的历史协议定义。
+ * @note 当前接收解析以 Referee_System.h/c 为准，不能只更新此处的 ext_* 接收类型。
  * @author kidneygood (you@domain.com)
  * @version 0.1
  * @date 2022-12-02
@@ -85,7 +87,7 @@ typedef enum
 	ID_student_interactive = 0x0301,	   // 机器人间交互数据
 } CmdID_e;
 
-/* 命令码数据段长,根据官方协议来定义长度，还有自定义数据长度 */
+/* 历史载荷长度定义，并非所有接收分支都使用本枚举；升级时与接收组件逐项核对。 */
 typedef enum
 {
 	LEN_game_state = 11,						 // 0x0001
@@ -122,7 +124,7 @@ typedef struct
 	uint8_t winner;
 } ext_game_result_t;
 
-/* ID: 0x0003  Byte:  32    比赛机器人血量数据 */
+/* ID: 0x0003  Byte: 16    历史血量类型，当前解析目标为 Referee_System.h 的 game_robot_HP_t。 */
 typedef struct
 {
 	uint16_t ally_1_robot_HP;
@@ -141,7 +143,7 @@ typedef struct
 	uint32_t event_type;
 } ext_event_data_t;
 
-/* ID: 0x0102  Byte:  3    场地补给站动作标识数据 */
+/* ID: 0x0102  Byte: 4    场地补给站动作标识数据（历史定义）。 */
 typedef struct
 {
 	uint8_t supply_projectile_id;
@@ -165,7 +167,7 @@ typedef struct
 	uint8_t power_management_shooter_output : 1;
 } ext_game_robot_state_t;
 
-/* ID: 0X0202  Byte: 16    实时功率热量数据 */
+/* ID: 0X0202  Byte: 14    实时功率热量数据（历史定义）。 */
 typedef struct
 {
 	uint16_t reserved_1;
@@ -176,7 +178,7 @@ typedef struct
 	uint16_t shooter_42mm_barrel_heat;
 } ext_power_heat_data_t;
 
-/* ID: 0x0203  Byte: 16    机器人位置数据 */
+/* ID: 0x0203  Byte: 16    历史位置定义；当前接收的 robot_pos_t 为另一套布局。 */
 typedef struct
 {
 	float x;
@@ -185,7 +187,7 @@ typedef struct
 	float yaw;
 } ext_game_robot_pos_t;
 
-/* ID: 0x0204  Byte:  6    机器人增益数据 */
+/* ID: 0x0204  Byte: 8    机器人增益数据（历史定义）。 */
 typedef struct
 {
 	uint8_t recovery_buff;
@@ -221,16 +223,16 @@ typedef struct
 
 /****************************机器人交互数据****************************/
 /****************************机器人交互数据****************************/
-/* 发送的内容数据段最大为 113 检测是否超出大小限制?实际上图形段不会超，数据段最多30个，也不会超*/
-/* 交互数据头结构 */
+/* 交互头属于有效 UI 发送链路；长度和频率限制应以目标赛季官方协议为准。 */
+/* 交互头三项各占两字节，机器人身份和客户端地址不能混用。 */
 typedef struct
 {
-	uint16_t data_cmd_id; // 由于存在多个内容 ID，但整个cmd_id 上行频率最大为 10Hz，请合理安排带宽。注意交互部分的上行频率
-	uint16_t sender_ID;
-	uint16_t receiver_ID;
+	uint16_t data_cmd_id; // 交互子命令；UI 删除、图形和文字共用外层命令 0x0301。
+	uint16_t sender_ID;   // 发送方机器人身份，不能填 UI 客户端地址。
+	uint16_t receiver_ID; // 接收目标；当前 UI 使用本机器人对应的客户端地址。
 } ext_student_interactive_header_data_t;
 
-/* 机器人id */
+/* 历史机器人编号（蓝方为十进制 101 起）；应用寻址目前仍在 Referee_Task 中映射。 */
 typedef enum
 {
 	// 红方机器人ID
@@ -253,7 +255,7 @@ typedef enum
 	RobotID_BRadar = 109,
 } Robot_ID_e;
 
-/* 交互数据ID */
+/* UI 操作子命令；数量、类型或操作码变化时同步调整 referee_UI 的组包分支。 */
 typedef enum
 {
 	UI_Data_ID_Del = 0x100,
@@ -269,7 +271,7 @@ typedef enum
 	Communicate_Data_ID = 0x0200,
 
 } Interactive_Data_ID_e;
-/* 交互数据长度 */
+/* UI 有效载荷长度，参与帧长和 CRC 计算，不包含外层帧头、命令码和尾 CRC。 */
 typedef enum
 {
 	Interactive_Data_LEN_Head = 6,
@@ -286,7 +288,7 @@ typedef enum
 /*
 	学生机器人间通信 cmd_id 0x0301，内容 ID:0x0200~0x02FF
 	自定义交互数据 机器人间通信：0x0301。
-	发送频率：上限 10Hz
+	历史自定义交互类型，当前 UI 不使用；频率限制按目标赛季协议核对。
 */
 // 自定义交互数据协议，可更改，更改后需要修改最上方宏定义数据长度的值
 typedef struct
@@ -312,10 +314,12 @@ typedef struct
 
 /****************************UI交互数据****************************/
 
-/* 图形数据 */
+/* 图元线上结构共 15 字节；C 位域布局依赖编译器，不能仅凭 sizeof 判断编码正确。
+ * 当前普通图形直接拷贝此结构，文字属性则由 referee_UI 显式按位编码。
+ */
 typedef struct
 {
-	uint8_t graphic_name[3];
+	uint8_t graphic_name[3]; // 对象标识；ADD/CHANGE/DELETE 必须使用一致的名称字节。
 	uint32_t operate_tpye : 3;
 	uint32_t graphic_tpye : 3;
 	uint32_t layer : 4;
@@ -336,7 +340,7 @@ typedef struct
 {
 	Graph_Data_t Graph_Control;
 	uint8_t show_Data[30];
-} String_Data_t; // 打印字符串数据
+} String_Data_t; // 15 字节图元控制 + 30 字节文字区；当前构造器正文最多 29 字节。
 
 /* 删除操作 */
 typedef enum

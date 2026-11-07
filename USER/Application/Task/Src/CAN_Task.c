@@ -18,7 +18,6 @@
 #include "INS_Task.h"
 #include "Motor.h"
 #include "bsp_can.h"
-#include "Remote_Control_COD.h"
 #include "bsp_dwt.h"
 #include "dji_motor.h"
 #include "bsp_uart.h"
@@ -44,7 +43,7 @@ static uint32_t last_loop_time_us = 0;
         osDelay(2); 
     }
 	
-//	DM_Motor_Command(pitch_dm_motor,Motor_Save_Zero_Position);    //设定电机零点
+//	DM_Motor_Command(pitch_dm_motor,Motor_Save_Zero_Position);    //璁惧畾鐢垫満闆剁偣
 	
 
 	DM_Motor_Enable_All();
@@ -58,7 +57,7 @@ static uint32_t last_loop_time_us = 0;
 		motor_start = DWT_GetTimeline_ms();
 		
 		// ==========================================
-		// 频率硬锁限制 (2kHz 限流)
+		// 棰戠巼纭攣闄愬埗 (2kHz 闄愭祦)
 		uint32_t now_us = DWT_GetTimeline_us(); 
 		if (now_us - last_loop_time_us < 500) 
 		{
