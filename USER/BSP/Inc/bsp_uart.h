@@ -47,8 +47,12 @@ typedef struct
     uint32_t vt03_last_rx_tick_ms;
     uint32_t vt03_last_recover_tick_ms;
     uint32_t vt03_recover_count;
+    uint32_t ch010_last_rx_tick_ms;
+    uint32_t ch010_last_recover_tick_ms;
+    uint32_t ch010_recover_count;
     uint8_t referee_rx_online; /* 最近收到原始字节，不保证这些字节组成有效裁判帧。 */
     uint8_t vt03_rx_online;
+    uint8_t ch010_rx_online;
 } BSP_UART_Comm_State_t;
 
 /* 完整裁判帧发送出口；限流丢弃或发送错误不会通过本接口返回。 */

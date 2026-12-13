@@ -6,13 +6,23 @@ build/
 .visualgdb/
 VisualGDB/
 
-# STM32 编译输出文件 (由 CMake 自动生成，不需要加入版本控制)
+# STM32 编译输出文件 (由 CMake / Keil 自动生成，不需要加入版本控制)
 *.o
+*.d
+*.crf
+*.dep
+*.axf
 *.elf
 *.bin
 *.hex
 *.map
 *.lst
+*.htm
+*.lnp
+*.iex
+
+# Visual Studio 本地缓存
+RCS_H7/.vs/
 
 *.json
 *.rdb

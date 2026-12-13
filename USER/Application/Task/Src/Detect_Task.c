@@ -20,6 +20,7 @@
 #include "bsp_gpio.h"
 #include "bsp_uart.h"
 #include "VT03.h"
+#include "CH010.h"
 
 
 /**
@@ -46,6 +47,7 @@ void Detect_Task(void const * argument)
 
     DR16_Monitor();
 		VT03_Monitor();
+        CH010_Monitor();
         BSP_UART_CommMonitor();
 
     osDelay(1);
