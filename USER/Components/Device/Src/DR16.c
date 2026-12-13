@@ -9,7 +9,7 @@
 #define DR16_ONLINE_RELOAD 250U
 #define DR16_OFFLINE_THRESHOLD 50U
 
-static DR16_Info_t dr16_info = {
+DR16_Info_t dr16_info = {
     .is_online = false,
     .online_count = DR16_ONLINE_RELOAD,
 };

@@ -14,6 +14,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "MiniPC.h"
+#include "stm32h7xx_hal.h"
 #include "usbd_cdc_if.h"
 #include "bsp_dwt.h"
 #include "CRC.h"       // 引入工程原有的官方 CRC 库
@@ -25,6 +26,8 @@
 // 实例化全局变量
 GimbalToVision_t gimbal_tx_data;
 VisionToGimbal_t vision_rx_data;
+volatile uint32_t vision_rx_count = 0U;
+static volatile uint32_t s_vision_last_rx_ms = 0U;
 static uint32_t last_minipc_tx_ms = 0U;
 
 
@@ -79,7 +82,16 @@ void MiniPC_Recvive_Info(uint8_t* Buff, const uint32_t *Len)
 
         // 4. 校验通过，将底层缓冲区的数据安全地拷贝到全局变量，供云台 PID 控制使用
         memcpy(&vision_rx_data, Buff, sizeof(VisionToGimbal_t));
-
-        // 可选提示：在这里可以清零一个全局的 "offline_counter" 变量，用来做视觉掉线保护
+        s_vision_last_rx_ms = HAL_GetTick();
+        vision_rx_count++;
     }
+}
+
+bool MiniPC_IsOnline(uint32_t timeout_ms)
+{
+    if (vision_rx_count == 0U)
+    {
+        return false;
+    }
+    return ((uint32_t)(HAL_GetTick() - s_vision_last_rx_ms) <= timeout_ms);
 }

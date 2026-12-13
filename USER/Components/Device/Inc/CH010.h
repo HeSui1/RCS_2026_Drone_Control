@@ -51,9 +51,11 @@ typedef struct
 
 typedef struct
 {
-    CH010_Euler_t angle;   /* 协议原生欧拉角（0x91 偏移 +48/+52/+56：pitch/roll/yaw） */
-    CH010_Gyro_t gyro;     /* 协议原生角速度（0x91 偏移 +24/+28/+32：pitch/roll/yaw） */
-    CH010_Accel_t accel;   /* 协议原生加速度（0x91 偏移 +12/+16/+20：x/y/z） */
+    CH010_Euler_t angle;   /* 协议原生欧拉角（0x91 偏移 +48/+52/+56） */
+    CH010_Gyro_t gyro;     /* 协议原生角速度（0x91 偏移 +24/+28/+32，兼容旧字段命名） */
+    CH010_Accel_t accel;   /* 协议原生加速度（0x91 偏移 +12/+16/+20：x/y/z，单位 g） */
+    float gyro_xyz[3];     /* 传感器本体三轴角速度 [Gx(+24), Gy(+28), Gz(+32)]，单位 deg/s */
+    float accel_xyz[3];    /* 传感器本体三轴加速度 [Ax(+12), Ay(+16), Az(+20)]，单位 g */
     float quat[4];         /* 可选四元数 [w, x, y, z]（当载荷长度 >= 76B 时更新） */
     bool has_quat;
     float yaw_total;       /* 跨 ±180° 连续展开后的多圈 Yaw 角，便于云台连续闭环 */
@@ -80,6 +82,8 @@ typedef struct
     CH010_Euler_t angle;
     CH010_Gyro_t gyro;
     CH010_Accel_t accel;
+    float gyro_xyz[3];
+    float accel_xyz[3];
     float yaw_total;
     float quat[4];
     bool has_quat;

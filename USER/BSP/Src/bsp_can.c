@@ -149,17 +149,21 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
 
 uint8_t CANTransmit(CANInstance *_instance, float timeout)
 {
-    // H7 FDCAN 发送逻辑：直接写入 Tx FIFO，非阻塞
-    // 我们配置了 32 深度的 Tx FIFO，很难发满，所以这里不进行 while 死等，提高实时性
-
-    // 如果需要发送长度非8字节，需要在这里更新 DataLength
-    // 默认为8，DJI电机不需要改动
-
-	uint32_t free_level = HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle);
-	
-    if (HAL_FDCAN_AddMessageToTxFifoQ(_instance->can_handle, &_instance->txconf, _instance->tx_buff) != HAL_OK)
+    (void)timeout;
+    if (_instance == NULL || _instance->can_handle == NULL)
     {
-        // 发送失败 (FIFO满)
+        return 0;
+    }
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(
+        _instance->can_handle, &_instance->txconf, _instance->tx_buff);
+    __set_PRIMASK(primask);
+
+    if (status != HAL_OK)
+    {
+        // 发送失败 (FIFO满或外设状态异常)
         return 0;
     }
     return 1;

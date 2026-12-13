@@ -212,6 +212,12 @@ bool CH010_ParseBuffer(const uint8_t *buf, uint16_t len)
             ch010_info.data.accel = accel;
             ch010_info.data.gyro = gyro;
             ch010_info.data.angle = angle;
+            ch010_info.data.accel_xyz[0] = accel.x;
+            ch010_info.data.accel_xyz[1] = accel.y;
+            ch010_info.data.accel_xyz[2] = accel.z;
+            ch010_info.data.gyro_xyz[0] = gyro.pitch; /* offset +24: Gx */
+            ch010_info.data.gyro_xyz[1] = gyro.roll;  /* offset +28: Gy */
+            ch010_info.data.gyro_xyz[2] = gyro.yaw;   /* offset +32: Gz */
             ch010_info.data.yaw_total = (float)ch010_info.data.yaw_round * CH010_YAW_WRAP_FULL + angle.yaw;
 
             if (has_quat)
@@ -286,6 +292,8 @@ bool CH010_ReadSample(CH010_Sample_t *sample)
     sample->angle = ch010_info.data.angle;
     sample->gyro = ch010_info.data.gyro;
     sample->accel = ch010_info.data.accel;
+    memcpy(sample->gyro_xyz, ch010_info.data.gyro_xyz, sizeof(sample->gyro_xyz));
+    memcpy(sample->accel_xyz, ch010_info.data.accel_xyz, sizeof(sample->accel_xyz));
     sample->yaw_total = ch010_info.data.yaw_total;
     memcpy(sample->quat, ch010_info.data.quat, sizeof(sample->quat));
     sample->has_quat = ch010_info.data.has_quat;

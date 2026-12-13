@@ -14,6 +14,7 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "dm_motor.h"
+#include "stm32h7xx_hal.h"
 #include <stdlib.h> // 包含 malloc
 #include <string.h> // 包含 memset
 
@@ -24,6 +25,40 @@
 //达妙电机实例池与全局索引
 static DM_Motor_Info_Typedef *dm_motor_instance[DM_MOTOR_CNT] = {NULL}; 
 static uint8_t dm_idx = 0;
+
+#define DM_BUS_CMD_SPACING_MS          5U   /* 同 CAN 总线管理帧(0xFB/0xFC/0xFD)最小错峰间隔 */
+#define DM_DISABLE_FAST_RETRY_MS       10U  /* 刚切失能且电机仍为 State==1 时快速补发 0xFD */
+#define DM_DISABLE_POLL_INTERVAL_MS    50U  /* 失能态 20Hz 轮询反馈 */
+#define DM_ENABLE_RETRY_INTERVAL_MS    50U  /* 未使能态 20Hz 重试 0xFC 使能 */
+#define DM_CLEAR_ERR_RETRY_INTERVAL_MS 100U /* 故障态 (State>=8) 每 100ms 发一次 0xFB 清错 */
+#define DM_FEEDBACK_TIMEOUT_MS         150U /* 使能态超过 150ms 无回包视为掉电重启，重新发 0xFC */
+
+static uint32_t dm_bus_last_cmd_ms[3] = {0U, 0U, 0U};
+static uint8_t dm_bus_cmd_sent[3] = {0U, 0U, 0U};
+
+static uint8_t DM_GetCanBusIndex(FDCAN_HandleTypeDef *hfdcan)
+{
+    if (hfdcan == &hfdcan1) return 0U;
+    if (hfdcan == &hfdcan2) return 1U;
+    return 2U;
+}
+
+static bool DM_CanBusCmdReady(FDCAN_HandleTypeDef *hfdcan, uint32_t now_ms)
+{
+    uint8_t bus_idx = DM_GetCanBusIndex(hfdcan);
+    if (dm_bus_cmd_sent[bus_idx] == 0U)
+    {
+        return true;
+    }
+    return (uint32_t)(now_ms - dm_bus_last_cmd_ms[bus_idx]) >= DM_BUS_CMD_SPACING_MS;
+}
+
+static void DM_MarkCanBusCmdSent(FDCAN_HandleTypeDef *hfdcan, uint32_t now_ms)
+{
+    uint8_t bus_idx = DM_GetCanBusIndex(hfdcan);
+    dm_bus_last_cmd_ms[bus_idx] = now_ms;
+    dm_bus_cmd_sent[bus_idx] = 1U;
+}
 
 
 static void DM_Motor_Decode(CANInstance *_instance);
@@ -79,6 +114,8 @@ DM_Motor_Info_Typedef* DM_Motor_Init(DM_Motor_Init_Config_s *config)
 	
     instance->FDCANFrame.TxIdentifier = config->can_init_config.tx_id;
     instance->FDCANFrame.RxIdentifier = config->can_init_config.rx_id;
+    instance->PosMin = config->pos_min;
+    instance->PosMax = config->pos_max;
 
     // 3. 注册到 CAN 总线
     // 把当前电机的实例指针绑到 id 上，这样触发接收中断时，回调函数就能认出是哪个电机
@@ -91,6 +128,12 @@ DM_Motor_Info_Typedef* DM_Motor_Init(DM_Motor_Init_Config_s *config)
     instance->speed_feedback_ptr = config->speed_feedback_ptr;
     instance->SpeedFeedbackLPFAlpha = config->speed_feedback_lpf_alpha;
     instance->FilteredSpeedFeedback = 0.0f;
+    instance->OutputDir = (config->output_dir < 0.0f) ? -1.0f : 1.0f;
+    instance->NativeKd = (config->native_kd > 0.0f) ? config->native_kd : 0.3f;
+    instance->MaxTorqueLimit = (config->max_torque_limit > 0.0f) ? config->max_torque_limit : 2.5f;
+    instance->ClosedLoopEnable = 0U;
+    instance->SpeedLoopOnly = 0U;
+    instance->TargetSpeedDeg = 0.0f;
     
     // 【修复新增】调用 controller.c 的接口，初始化两个环的 PID 实例
     PIDInit(&instance->angle_PID, &config->angle_pid_config);
@@ -98,6 +141,10 @@ DM_Motor_Info_Typedef* DM_Motor_Init(DM_Motor_Init_Config_s *config)
     // ========================================================
     // 4. 标记初始化完成
     instance->Data.Initlized = true;
+    instance->EnableRequested = 0U;
+    instance->ClearErrorPending = 0U;
+    instance->AutoClearError = 1U;
+    instance->LastCmdMs = HAL_GetTick() - 1000U;
 		
 		if (dm_idx < DM_MOTOR_CNT) {
         dm_motor_instance[dm_idx++] = instance;
@@ -119,6 +166,19 @@ float F_Loop_Constrain(float Input, float Min_Value, float Max_Value);
 static float uint_to_float(int X_int, float X_min, float X_max, int Bits);
 
 static int float_to_uint(float x, float x_min, float x_max, int bits);
+
+static float DM_Clamp(float value, float min_val, float max_val)
+{
+    if (value < min_val)
+    {
+        return min_val;
+    }
+    if (value > max_val)
+    {
+        return max_val;
+    }
+    return value;
+}
 
 //------------------------------------------------------------------------------
 
@@ -160,14 +220,17 @@ float F_Loop_Constrain(float Input, float Min_Value, float Max_Value)
  * @param  *DM_Motor：pointer to the DM_Motor instance
  * @param  CMD：Transmit Command  
  */
-void DM_Motor_Command(DM_Motor_Info_Typedef *DM_Motor, DM_Motor_CMD_Type_e CMD)
+uint8_t DM_Motor_Command(DM_Motor_Info_Typedef *DM_Motor, DM_Motor_CMD_Type_e CMD)
 {
-    if (DM_Motor->motor_can_instance == NULL) return; // 安全检查
+    if (DM_Motor == NULL || DM_Motor->motor_can_instance == NULL) return 0U; // 安全检查
 
     CANInstance *instance = DM_Motor->motor_can_instance;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
 
     // 恢复基础 ID (防止之前使用了位置/速度模式导致 ID 发生偏移)
     instance->txconf.Identifier = DM_Motor->FDCANFrame.TxIdentifier;
+    instance->txconf.DataLength = FDCAN_DLC_BYTES_8;
 
     // 达妙指令前7个字节固定为 0xFF
     memset(instance->tx_buff, 0xFF, 7); 
@@ -182,12 +245,27 @@ void DM_Motor_Command(DM_Motor_Info_Typedef *DM_Motor, DM_Motor_CMD_Type_e CMD)
         case Motor_Save_Zero_Position :
             instance->tx_buff[7] = 0xFE; 
             break;
+        case Motor_Clear_Error :
+            instance->tx_buff[7] = 0xFB;
+            break;
         default:
-            return;  
+            __set_PRIMASK(primask);
+            return 0U;  
     }
     
     // 调用 BSP 层的发送接口
-    CANTransmit(instance, 1);
+    uint8_t ok = CANTransmit(instance, 1);
+    DM_Motor->LastSentCmd = instance->tx_buff[7];
+    if (ok)
+    {
+        DM_Motor->CmdTxCount++;
+    }
+    else
+    {
+        DM_Motor->CmdTxFailCount++;
+    }
+    __set_PRIMASK(primask);
+    return ok;
 }
 
 /**
@@ -195,23 +273,36 @@ void DM_Motor_Command(DM_Motor_Info_Typedef *DM_Motor, DM_Motor_CMD_Type_e CMD)
  * @param  *DM_Motor  pointer to the DM_Motor
  * @param  Postion Velocity KP KD Torgue: Target
  */
-void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, float Velocity, float KP, float KD, float Torque)
+uint8_t DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, float Velocity, float KP, float KD, float Torque)
 {
-    if(DM_Motor->motor_can_instance == NULL) return; // 安全检查
+    if(DM_Motor == NULL || DM_Motor->motor_can_instance == NULL) return 0U; // 安全检查
 
     CANInstance *instance = DM_Motor->motor_can_instance;
     uint8_t *tx_buff = instance->tx_buff; // 拿到发送缓冲区的指针，方便下面赋值
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
 
     if(DM_Motor->Control_Mode == MIT){
         uint16_t Postion_Tmp, Velocity_Tmp, Torque_Tmp, KP_Tmp, KD_Tmp;
+
+        if (DM_Motor->PosMax > DM_Motor->PosMin)
+        {
+            Postion = DM_Clamp(Postion, DM_Motor->PosMin, DM_Motor->PosMax);
+        }
+        Postion  = DM_Clamp(Postion,  -DM_Motor->Param_Range.P_MAX, DM_Motor->Param_Range.P_MAX);
+        Velocity = DM_Clamp(Velocity, -DM_Motor->Param_Range.V_MAX, DM_Motor->Param_Range.V_MAX);
+        Torque   = DM_Clamp(Torque,   -DM_Motor->Param_Range.T_MAX, DM_Motor->Param_Range.T_MAX);
+        KP       = DM_Clamp(KP, 0.0f, 500.0f);
+        KD       = DM_Clamp(KD, 0.0f, 5.0f);
          
         Postion_Tmp  = float_to_uint(Postion, -DM_Motor->Param_Range.P_MAX, DM_Motor->Param_Range.P_MAX, 16);
         Velocity_Tmp = float_to_uint(Velocity, -DM_Motor->Param_Range.V_MAX, DM_Motor->Param_Range.V_MAX, 12);
         Torque_Tmp   = float_to_uint(Torque, -DM_Motor->Param_Range.T_MAX, DM_Motor->Param_Range.T_MAX, 12);
-        KP_Tmp = float_to_uint(KP, 0, 500, 12);
-        KD_Tmp = float_to_uint(KD, 0, 5, 12);
+        KP_Tmp = float_to_uint(KP, 0.0f, 500.0f, 12);
+        KD_Tmp = float_to_uint(KD, 0.0f, 5.0f, 12);
          
         instance->txconf.Identifier = DM_Motor->FDCANFrame.TxIdentifier; // 确保使用基础 ID
+        instance->txconf.DataLength = FDCAN_DLC_BYTES_8;
          
         tx_buff[0] = (uint8_t)(Postion_Tmp >> 8);
         tx_buff[1] = (uint8_t)(Postion_Tmp);
@@ -228,6 +319,7 @@ void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, floa
         
         // 利用现成的 txconf 动态修改发送 ID
         instance->txconf.Identifier = DM_Motor->FDCANFrame.TxIdentifier + 0x100;
+        instance->txconf.DataLength = FDCAN_DLC_BYTES_8;
         
         tx_buff[0] = *(Postion_Tmp);
         tx_buff[1] = *(Postion_Tmp + 1);
@@ -243,6 +335,7 @@ void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, floa
         
         // 利用现成的 txconf 动态修改发送 ID
         instance->txconf.Identifier = DM_Motor->FDCANFrame.TxIdentifier + 0x200;
+        instance->txconf.DataLength = FDCAN_DLC_BYTES_8;
         
         tx_buff[0] = *(Velocity_Tmp);
         tx_buff[1] = *(Velocity_Tmp + 1);
@@ -255,7 +348,17 @@ void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, floa
     }
      
     // 打包完毕，调用你的 BSP 接口将数据推入硬件 FIFO
-    CANTransmit(instance, 1);
+    uint8_t ok = CANTransmit(instance, 1);
+    if (ok)
+    {
+        DM_Motor->CtrlTxCount++;
+    }
+    else
+    {
+        DM_Motor->CtrlTxFailCount++;
+    }
+    __set_PRIMASK(primask);
+    return ok;
 }
 
 ///**
@@ -292,7 +395,7 @@ void DM_Motor_CAN_TxMessage(DM_Motor_Info_Typedef *DM_Motor, float Postion, floa
 
 
 /**
- * @brief 达妙电机 MIT 模式终极闭环 (MCU双环前馈 + 达妙原生阻尼)
+ * @brief 达妙电机 MIT 模式串级闭环 (原 DM3507 方案：MCU 角度+速度双环力矩 + 达妙原生阻尼)
  */
 void DM_Motor_MIT_Calc(DM_Motor_Info_Typedef *motor, float target_angle)
 {
@@ -310,42 +413,96 @@ void DM_Motor_MIT_Calc(DM_Motor_Info_Typedef *motor, float target_angle)
     }
 
     // ====================================================
-    // 1. MCU 角度环：算出期望速度 (deg/s)
+    // 1. MCU 角度环（或纯速度调试模式直接给定目标角速度 deg/s）
     // ====================================================
-    float target_speed_deg = PIDCalculate(&motor->angle_PID, *(motor->angle_feedback_ptr), target_angle);
+    float target_speed_deg;
+    if (motor->SpeedLoopOnly != 0U)
+    {
+        target_speed_deg = motor->TargetSpeedDeg;
+    }
+    else
+    {
+        target_speed_deg = PIDCalculate(&motor->angle_PID, *(motor->angle_feedback_ptr), target_angle);
+    }
     target_speed_deg += motor->Control_Info.VelocityFeedforward;
+    if (motor->Param_Range.V_MAX > 0.0f)
+    {
+        float max_vel_deg = motor->Param_Range.V_MAX * 57.2957795f;
+        target_speed_deg = DM_Clamp(target_speed_deg, -max_vel_deg, max_vel_deg);
+    }
+
+    float dir = (motor->OutputDir < 0.0f) ? -1.0f : 1.0f;
+    float final_target_speed_rad = dir * (target_speed_deg * 0.0174532925f);
 
     // ====================================================
-    // 2. MCU 速度环：算出期望力矩 (Nm) - 负责推平弹簧阻力
+    // 2. 编码器机械软限位软墙：在速度环之前连续限速，避免 speed_PID 顶着软限位积分饱和
     // ====================================================
-    float target_torque = PIDCalculate(&motor->speed_PID, speed_feedback, target_speed_deg);
-    target_torque += motor->Control_Info.TorqueFeedforward;
-    
-    float final_torque = -target_torque; // 保持你之前的力矩方向符号不变
-    
-    // 总力矩限幅保护
-    if(final_torque > 2.0f) final_torque = 2.0f;
-    if(final_torque < -2.0f) final_torque = -2.0f;
+    uint8_t hit_pos_min = 0U;
+    uint8_t hit_pos_max = 0U;
+    if (motor->PosMax > motor->PosMin)
+    {
+        const float soft_wall_kp = 15.0f; /* 临近边界柔顺减速斜率 (rad/s per rad)，低于外环 Kp 保证过阻尼无反弹 */
+        const float soft_wall_return_max = 1.0f;
+
+        float min_allowed_vel = -soft_wall_kp * (motor->Data.Position - motor->PosMin);
+        if (min_allowed_vel > soft_wall_return_max) min_allowed_vel = soft_wall_return_max;
+        if (final_target_speed_rad < min_allowed_vel)
+        {
+            final_target_speed_rad = min_allowed_vel;
+            target_speed_deg = dir * (final_target_speed_rad * 57.2957795f);
+            if ((dir * motor->angle_PID.Iout) < 0.0f) motor->angle_PID.Iout = 0.0f;
+            hit_pos_min = 1U;
+        }
+
+        float max_allowed_vel = soft_wall_kp * (motor->PosMax - motor->Data.Position);
+        if (max_allowed_vel < -soft_wall_return_max) max_allowed_vel = -soft_wall_return_max;
+        if (final_target_speed_rad > max_allowed_vel)
+        {
+            final_target_speed_rad = max_allowed_vel;
+            target_speed_deg = dir * (final_target_speed_rad * 57.2957795f);
+            if ((dir * motor->angle_PID.Iout) > 0.0f) motor->angle_PID.Iout = 0.0f;
+            hit_pos_max = 1U;
+        }
+    }
 
     // ====================================================
-    // 3. 达妙阻尼层转换：将期望速度转为底层单位 (rad/s)
+    // 3. MCU 速度环：算出期望力矩 (Nm) - 变速积分自动克服重力/摩擦
     // ====================================================
-    float target_speed_rad = target_speed_deg * 0.0174533f;
-    
-    // 保持方向一致（力矩加了负号，这里的期望速度也要加负号，以配合底层）
-    float final_target_speed_rad = -target_speed_rad;
+    float pid_torque = PIDCalculate(&motor->speed_PID, speed_feedback, target_speed_deg);
+
+    if (motor->PosMax > motor->PosMin)
+    {
+        if ((motor->Data.Position <= motor->PosMin) || (hit_pos_min != 0U && motor->Data.Position <= (motor->PosMin + 0.01f)))
+        {
+            if ((dir * pid_torque) < 0.0f) pid_torque = 0.0f;
+            if ((dir * motor->speed_PID.Iout) < 0.0f) motor->speed_PID.Iout = 0.0f;
+        }
+        else if ((motor->Data.Position >= motor->PosMax) || (hit_pos_max != 0U && motor->Data.Position >= (motor->PosMax - 0.01f)))
+        {
+            if ((dir * pid_torque) > 0.0f) pid_torque = 0.0f;
+            if ((dir * motor->speed_PID.Iout) > 0.0f) motor->speed_PID.Iout = 0.0f;
+        }
+    }
+
+    float torque_limit = (motor->MaxTorqueLimit > 0.0f) ? motor->MaxTorqueLimit : 2.5f;
+    if (torque_limit > motor->Param_Range.T_MAX)
+    {
+        torque_limit = motor->Param_Range.T_MAX;
+    }
+
+    float target_torque = pid_torque + motor->Control_Info.TorqueFeedforward;
+    float final_torque = DM_Clamp(dir * target_torque, -torque_limit, torque_limit);
+    float native_kd = DM_Clamp(motor->NativeKd, 0.0f, 5.0f);
 
     // ====================================================
-    // 4. 终极指令下发：MCU前馈推土机 + 达妙原生避震器
+    // 5. 终极指令下发：MCU 双环力矩 + 达妙原生 20kHz 阻尼
     // ====================================================
-    float native_kd = 0.3f; // 避震阻尼系数，0.1~0.3 左右，负责吸收震动
-
-    DM_Motor_Set_MIT_Target(motor, 
+    DM_Motor_Set_MIT_Target(motor,
                             0.0f,                   // P_des: 0
                             final_target_speed_rad, // V_des: 期望速度 (rad/s)
                             0.0f,                   // Kp: 0
-                            native_kd,              // Kd: 达妙原生阻尼 (液压避震)
-                            final_torque);          // T_ff: MCU算出的推土机力矩
+                            native_kd,              // Kd: 达妙原生阻尼
+                            final_torque);          // T_ff: MCU 串级 PID 力矩
 }
 
 
@@ -365,14 +522,97 @@ void DM_Motor_Set_Target_Feedforward(DM_Motor_Info_Typedef *motor, float target_
     motor->Control_Info.TorqueFeedforward = target_torque;
 }
 
+static void DM_ResetPIDInstance(PIDInstance *pid, float cur_measure)
+{
+    pid->Measure = cur_measure;
+    pid->Last_Measure = cur_measure;
+    pid->Err = 0.0f;
+    pid->Last_Err = 0.0f;
+    pid->Last_ITerm = 0.0f;
+    pid->Pout = 0.0f;
+    pid->Iout = 0.0f;
+    pid->Dout = 0.0f;
+    pid->ITerm = 0.0f;
+    pid->Output = 0.0f;
+    pid->Last_Output = 0.0f;
+    pid->Last_Dout = 0.0f;
+    (void)DWT_GetDeltaT(&pid->DWT_CNT);
+}
+
+void DM_Motor_Reset_PID(DM_Motor_Info_Typedef *motor)
+{
+    if (motor == NULL) return;
+    float ang_fb = (motor->angle_feedback_ptr != NULL) ? *(motor->angle_feedback_ptr) : 0.0f;
+    float spd_fb = (motor->speed_feedback_ptr != NULL) ? *(motor->speed_feedback_ptr) : 0.0f;
+    motor->FilteredSpeedFeedback = spd_fb;
+    DM_ResetPIDInstance(&motor->angle_PID, ang_fb);
+    DM_ResetPIDInstance(&motor->speed_PID, spd_fb);
+}
+
+void DM_Motor_Set_ClosedLoop_Enable(DM_Motor_Info_Typedef *motor, uint8_t enable)
+{
+    if (motor == NULL) return;
+    uint8_t req = (enable != 0U) ? 1U : 0U;
+    if (req == 0U)
+    {
+        if (motor->ClosedLoopEnable != 0U)
+        {
+            motor->ClosedLoopEnable = 0U;
+            DM_Motor_Reset_PID(motor);
+        }
+    }
+    else
+    {
+        if (motor->ClosedLoopEnable == 0U)
+        {
+            DM_Motor_Reset_PID(motor);
+            motor->ClosedLoopEnable = 1U;
+        }
+    }
+}
+
+void DM_Motor_Set_Speed_Only_Target(DM_Motor_Info_Typedef *motor, uint8_t speed_only, float target_speed_deg)
+{
+    if (motor == NULL) return;
+    uint8_t mode = (speed_only != 0U) ? 1U : 0U;
+    if (motor->SpeedLoopOnly != mode)
+    {
+        motor->SpeedLoopOnly = mode;
+        DM_Motor_Reset_PID(motor);
+    }
+    motor->TargetSpeedDeg = target_speed_deg;
+}
+
+void DM_Motor_Set_Enable(DM_Motor_Info_Typedef *motor, uint8_t enable)
+{
+    if (motor == NULL) return;
+    uint8_t req = (enable != 0U) ? 1U : 0U;
+    if (motor->EnableRequested != req)
+    {
+        motor->EnableRequested = req;
+        /* 状态边沿切换时清退节流窗口，让 CAN_Task 在下一个周期立即执行 */
+        motor->LastCmdMs = HAL_GetTick() - 1000U;
+    }
+}
+
+void DM_Motor_Request_Clear_Error(DM_Motor_Info_Typedef *motor)
+{
+    if (motor == NULL) return;
+    motor->ClearErrorPending = 1U;
+}
+
 void DM_Motor_Set_MIT_Target(DM_Motor_Info_Typedef *motor, float pos, float vel, float kp, float kd, float torq)
 {
     if (motor == NULL) return;
-    motor->Control_Info.Position = pos;
-    motor->Control_Info.Velocity = vel;
-    motor->Control_Info.KP = kp;
-    motor->Control_Info.KD = kd;
-    motor->Control_Info.Torque = torq;
+    if (motor->PosMax > motor->PosMin)
+    {
+        pos = DM_Clamp(pos, motor->PosMin, motor->PosMax);
+    }
+    motor->Control_Info.Position = DM_Clamp(pos, -motor->Param_Range.P_MAX, motor->Param_Range.P_MAX);
+    motor->Control_Info.Velocity = DM_Clamp(vel, -motor->Param_Range.V_MAX, motor->Param_Range.V_MAX);
+    motor->Control_Info.KP = DM_Clamp(kp, 0.0f, 500.0f);
+    motor->Control_Info.KD = DM_Clamp(kd, 0.0f, 5.0f);
+    motor->Control_Info.Torque = DM_Clamp(torq, -motor->Param_Range.T_MAX, motor->Param_Range.T_MAX);
 }
 
 void DM_Motor_Set_PosVel_Target(DM_Motor_Info_Typedef *motor, float pos, float vel_limit)
@@ -384,73 +624,118 @@ void DM_Motor_Set_PosVel_Target(DM_Motor_Info_Typedef *motor, float pos, float v
 
 
 /**
- * @brief 遍历所有达妙电机，统一发送控制帧
- * @note   这个函数应该被放在 1kHz 的定时任务 (如 CAN_Task) 中循环调用
+ * @brief 遍历所有达妙电机，在 CAN_Task 中统一调度失能/清错/使能/MIT控制帧（单任务独占 CAN TX）
+ * @note  同总线多电机管理帧 (0xFB/0xFC/0xFD) 自动错峰至少 5ms，避免 CAN2 上大小 Pitch 同时发包竞争
  */
 void DM_Motor_Control(void)
 {
     DM_Motor_Info_Typedef *motor;
+    uint32_t now_ms = HAL_GetTick();
 
-    // 遍历所有已注册的达妙电机
     for (size_t i = 0; i < dm_idx; ++i)
     {
         motor = dm_motor_instance[i];
-        
-        // 安全检查：如果指针非空且已经初始化
-        if (motor != NULL && motor->Data.Initlized == true && motor->Data.State == 1)
+        if (motor == NULL || motor->Data.Initlized != true || motor->motor_can_instance == NULL)
         {
-					// === 增加闭环计算入口 ===
-            if (motor->Control_Mode == MIT && motor->angle_feedback_ptr != NULL && motor->speed_feedback_ptr != NULL)
-            {
-                DM_Motor_MIT_Calc(motor, motor->Control_Info.Angle);
-            }
-            // =========================
-            // 直接将该电机 Control_Info 中的参数喂给底层的 CAN 发送函数
-            DM_Motor_CAN_TxMessage(motor, 
-                                   motor->Control_Info.Position, 
-                                   motor->Control_Info.Velocity, 
-                                   motor->Control_Info.KP, 
-                                   motor->Control_Info.KD, 
-                                   motor->Control_Info.Torque);
+            continue;
         }
+
+        FDCAN_HandleTypeDef *bus = motor->motor_can_instance->can_handle;
+        bool feedback_fresh = (motor->Data.rx_count > 0U) &&
+                              ((uint32_t)(now_ms - motor->Data.last_rx_ms) <= DM_FEEDBACK_TIMEOUT_MS);
+
+        /* 1. 手动清错请求优先处理 */
+        if (motor->ClearErrorPending != 0U)
+        {
+            if (DM_CanBusCmdReady(bus, now_ms))
+            {
+                motor->ClearErrorPending = 0U;
+                motor->LastCmdMs = now_ms;
+                DM_MarkCanBusCmdSent(bus, now_ms);
+                DM_Motor_Command(motor, Motor_Clear_Error);
+            }
+            continue;
+        }
+
+        /* 2. 请求失能态：若仍处于 State==1 快速补发 0xFD，否则 50ms 轮询反馈保持断力 */
+        if (motor->EnableRequested == 0U)
+        {
+            uint32_t interval_ms = (feedback_fresh && (motor->Data.State == 1U))
+                                       ? DM_DISABLE_FAST_RETRY_MS
+                                       : DM_DISABLE_POLL_INTERVAL_MS;
+            if (((uint32_t)(now_ms - motor->LastCmdMs) >= interval_ms) && DM_CanBusCmdReady(bus, now_ms))
+            {
+                motor->LastCmdMs = now_ms;
+                DM_MarkCanBusCmdSent(bus, now_ms);
+                DM_Motor_Command(motor, Motor_Disable);
+            }
+            continue;
+        }
+
+        /* 3. 请求使能态但反馈报故障码 (State >= 0x08)：先发 0xFB 清错，不可直接发 0xFC/MIT */
+        if (feedback_fresh && (motor->Data.State >= 0x08U))
+        {
+            if ((motor->AutoClearError != 0U) &&
+                ((uint32_t)(now_ms - motor->LastCmdMs) >= DM_CLEAR_ERR_RETRY_INTERVAL_MS) &&
+                DM_CanBusCmdReady(bus, now_ms))
+            {
+                motor->LastCmdMs = now_ms;
+                DM_MarkCanBusCmdSent(bus, now_ms);
+                DM_Motor_Command(motor, Motor_Clear_Error);
+            }
+            continue;
+        }
+
+        /* 4. 请求使能态但尚未收到有效 State==1（含掉电重启超时恢复）：按 50ms 错峰发 0xFC */
+        if (!feedback_fresh || (motor->Data.State != 1U))
+        {
+            if (((uint32_t)(now_ms - motor->LastCmdMs) >= DM_ENABLE_RETRY_INTERVAL_MS) &&
+                DM_CanBusCmdReady(bus, now_ms))
+            {
+                motor->LastCmdMs = now_ms;
+                DM_MarkCanBusCmdSent(bus, now_ms);
+                DM_Motor_Command(motor, Motor_Enable);
+            }
+            continue;
+        }
+
+        /* 5. 已确认使能 (State == 1 且反馈新鲜)：按需执行 DM3507 串级 MIT 闭环并下发控制帧 */
+        if (motor->ClosedLoopEnable != 0U &&
+            motor->Control_Mode == MIT &&
+            motor->angle_feedback_ptr != NULL &&
+            motor->speed_feedback_ptr != NULL)
+        {
+            DM_Motor_MIT_Calc(motor, motor->Control_Info.Angle);
+        }
+
+        DM_Motor_CAN_TxMessage(motor,
+                               motor->Control_Info.Position,
+                               motor->Control_Info.Velocity,
+                               motor->Control_Info.KP,
+                               motor->Control_Info.KD,
+                               motor->Control_Info.Torque);
     }
 }
 
 /**
- * @brief  一键使能所有已注册的达妙电机
- * @note   建议在所有电机 Init 完成后，在 Task 的进入循环前调用
+ * @brief  一键请求使能所有已注册的达妙电机（由 CAN_Task 统一错峰发包）
  */
 void DM_Motor_Enable_All(void)
 {
-    DM_Motor_Info_Typedef *motor;
-
     for (size_t i = 0; i < dm_idx; ++i)
     {
-        motor = dm_motor_instance[i];
-        
-        // 确保指针安全且电机已被成功初始化
-        if (motor != NULL && motor->Data.Initlized == true)
-        {
-            DM_Motor_Command(motor, Motor_Enable);
-        }
+        DM_Motor_Set_Enable(dm_motor_instance[i], 1U);
     }
 }
 
 /**
- * @brief  一键失能所有已注册的达妙电机 (为了代码的完整性和安全性)
+ * @brief  一键请求失能所有已注册的达妙电机（由 CAN_Task 统一发包）
  */
 void DM_Motor_Disable_All(void)
 {
-    DM_Motor_Info_Typedef *motor;
-
     for (size_t i = 0; i < dm_idx; ++i)
     {
-        motor = dm_motor_instance[i];
-        
-        if (motor != NULL && motor->Data.Initlized == true)
-        {
-            DM_Motor_Command(motor, Motor_Disable);
-        }
+        DM_Motor_Set_Enable(dm_motor_instance[i], 0U);
     }
 }
 
@@ -470,8 +755,20 @@ static void DM_Motor_Decode(CANInstance *_instance)
     // 2. 原来的 if(*Identifier != DM_Motor->FDCANFrame.RxIdentifier) return; 被删除了！
     // 因为你的 bsp_can 已经完美保证了进到这里的绝对是属于这个电机的报文。
 
-    // 3. 下面的解析逻辑原封不动
-    DM_Motor->Data.State = Rx_Buf[0] >> 4;
+    // 校验反馈帧 Data[0] 低 4 位是否为本电机的 CAN ID 低 4 位，防止同总线或错 ID 误解析
+    uint8_t feedback_id = Rx_Buf[0] & 0x0FU;
+    if (feedback_id != (uint8_t)(DM_Motor->FDCANFrame.TxIdentifier & 0x0FU))
+    {
+        DM_Motor->Data.id_mismatch_count++;
+        return;
+    }
+
+    DM_Motor->Data.Motor_ID = feedback_id;
+    DM_Motor->Data.State = (Rx_Buf[0] >> 4) & 0x0FU;
+    if (DM_Motor->Data.State >= 0x08U)
+    {
+        DM_Motor->Data.LastErrorState = DM_Motor->Data.State;
+    }
     DM_Motor->Data.P_int = ((uint16_t)(Rx_Buf[1]) << 8) | ((uint16_t)(Rx_Buf[2]));
     DM_Motor->Data.V_int = ((uint16_t)(Rx_Buf[3]) << 4) | ((uint16_t)(Rx_Buf[4]) >> 4);
     DM_Motor->Data.T_int = ((uint16_t)(Rx_Buf[4] & 0xF) << 8) | ((uint16_t)(Rx_Buf[5]));
@@ -482,6 +779,8 @@ static void DM_Motor_Decode(CANInstance *_instance)
 
     DM_Motor->Data.Temperature_MOS   = (float)(Rx_Buf[6]);
     DM_Motor->Data.Temperature_Rotor = (float)(Rx_Buf[7]);
+    DM_Motor->Data.rx_count++;
+    DM_Motor->Data.last_rx_ms = HAL_GetTick();
 }
 
 static float uint_to_float(int X_int, float X_min, float X_max, int Bits){
@@ -495,5 +794,6 @@ static int float_to_uint(float x, float x_min, float x_max, int bits){
 
     float span = x_max - x_min;
     float offset = x_min;
+    x = DM_Clamp(x, x_min, x_max);
     return (int) ((x-offset)*((float)((1<<bits)-1))/span);
 }

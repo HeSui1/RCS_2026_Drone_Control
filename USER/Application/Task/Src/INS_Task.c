@@ -15,6 +15,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "cmsis_os.h"
 #include "INS_Task.h"
+#include "CH010.h"
 #include "bmi088.h"
 #include "lpf.h"
 #include "pid.h"
@@ -47,8 +48,200 @@ typedef struct
 } INS_Info_Typedef;
 
 static INS_Info_Typedef INS_Info;
-static attitude_t INS_Output;
+attitude_t INS_Output = {
+	.q = {1.0f, 0.0f, 0.0f, 0.0f},
+};
 
+#if INS_USE_CH010
+#define INS_GRAVITY_MPS2 9.80665f
+
+/*
+ * CH010 传感器系 S -> 机器人统一 FLU 右手系 B 的常值安装旋转矩阵 R_B_from_S (SO(3), det = +1):
+ *   +X_B (前) = +X_S
+ *   +Y_B (左) = -Y_S
+ *   +Z_B (上) = -Z_S
+ * 等价于绕 X 轴旋转 180°，对应单位四元数 q_B_from_S = [0, 1, 0, 0]。
+ *
+ * 将世界系绕 +Z_W 旋转 180° (q_world_align = [0, 0, 0, 1])，使开机水平朝前时
+ * q ≈ [1, 0, 0, 0]、Yaw ≈ 0°（避免落于 ±180° 边界），不改变重力方向及本体三轴角速度/加速度。
+ */
+static const float INS_CH010_R_B_FROM_S[3][3] = {
+	{ 1.0f,  0.0f,  0.0f},
+	{ 0.0f, -1.0f,  0.0f},
+	{ 0.0f,  0.0f, -1.0f},
+};
+static const float INS_CH010_Q_B_FROM_S[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+static const float INS_CH010_Q_WORLD_ALIGN[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+static bool ins_ch010_initialized = false;
+static uint32_t ins_ch010_last_frame_count = 0U;
+
+static void INS_QuatMultiply(const float a[4], const float b[4], float out[4])
+{
+	out[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+	out[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+	out[2] = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+	out[3] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+}
+
+static bool INS_QuatNormalize(float q[4])
+{
+	float norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+	if (!(norm_sq > 1e-8f))
+	{
+		return false;
+	}
+	float inv_norm = 1.0f / sqrtf(norm_sq);
+	q[0] *= inv_norm;
+	q[1] *= inv_norm;
+	q[2] *= inv_norm;
+	q[3] *= inv_norm;
+	return true;
+}
+
+static void INS_Mat3Vec3(const float R[3][3], const float v_in[3], float v_out[3])
+{
+	for (uint8_t i = 0U; i < 3U; ++i)
+	{
+		v_out[i] = R[i][0] * v_in[0] + R[i][1] * v_in[1] + R[i][2] * v_in[2];
+	}
+}
+
+static void INS_UpdateFromCH010(void)
+{
+	CH010_Sample_t sample;
+	if (!CH010_ReadSample(&sample) || !sample.has_quat)
+	{
+		return;
+	}
+	if (sample.frame_count == ins_ch010_last_frame_count)
+	{
+		return;
+	}
+	ins_ch010_last_frame_count = sample.frame_count;
+
+	float q_ws[4] = {sample.quat[0], sample.quat[1], sample.quat[2], sample.quat[3]};
+	if (!INS_QuatNormalize(q_ws))
+	{
+		return;
+	}
+
+	/* q_wb = q_world_align ⊗ q_ws ⊗ conj(q_b_from_s) */
+	float q_bs_conj[4] = {
+		INS_CH010_Q_B_FROM_S[0],
+		-INS_CH010_Q_B_FROM_S[1],
+		-INS_CH010_Q_B_FROM_S[2],
+		-INS_CH010_Q_B_FROM_S[3],
+	};
+	float q_tmp[4];
+	float q_wb[4];
+	INS_QuatMultiply(q_ws, q_bs_conj, q_tmp);
+	INS_QuatMultiply(INS_CH010_Q_WORLD_ALIGN, q_tmp, q_wb);
+	if (!INS_QuatNormalize(q_wb))
+	{
+		return;
+	}
+
+	/* 保证四元数半球连续性，避免上位机收到 ±q 跳变 */
+	if (!ins_ch010_initialized)
+	{
+		if (q_wb[0] < 0.0f)
+		{
+			q_wb[0] = -q_wb[0];
+			q_wb[1] = -q_wb[1];
+			q_wb[2] = -q_wb[2];
+			q_wb[3] = -q_wb[3];
+		}
+	}
+	else
+	{
+		float dot = q_wb[0] * INS_Output.q[0] + q_wb[1] * INS_Output.q[1] +
+		            q_wb[2] * INS_Output.q[2] + q_wb[3] * INS_Output.q[3];
+		if (dot < 0.0f)
+		{
+			q_wb[0] = -q_wb[0];
+			q_wb[1] = -q_wb[1];
+			q_wb[2] = -q_wb[2];
+			q_wb[3] = -q_wb[3];
+		}
+	}
+
+	/* 标准右手系 FLU 内旋 Z-Y-X 欧拉角: Yaw(+Z左转正), Pitch(+Y低头正/抬头负), Roll(+X右倾正) */
+	float w = q_wb[0];
+	float x = q_wb[1];
+	float y = q_wb[2];
+	float z = q_wb[3];
+
+	float yaw_rad = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
+	float sin_pitch = 2.0f * (w * y - x * z);
+	if (sin_pitch > 1.0f)
+	{
+		sin_pitch = 1.0f;
+	}
+	else if (sin_pitch < -1.0f)
+	{
+		sin_pitch = -1.0f;
+	}
+	float pitch_rad = asinf(sin_pitch);
+	float roll_rad = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
+
+	float yaw_deg = yaw_rad * RadiansToDegrees;
+	float pitch_deg = pitch_rad * RadiansToDegrees;
+	float roll_deg = roll_rad * RadiansToDegrees;
+
+	if (!ins_ch010_initialized)
+	{
+		INS_Info.YawRoundCount = 0;
+		INS_Info.Last_Yaw_Angle = yaw_deg;
+		ins_ch010_initialized = true;
+	}
+	else
+	{
+		if (yaw_deg - INS_Info.Last_Yaw_Angle < -180.0f)
+		{
+			INS_Info.YawRoundCount++;
+		}
+		else if (yaw_deg - INS_Info.Last_Yaw_Angle > 180.0f)
+		{
+			INS_Info.YawRoundCount--;
+		}
+		INS_Info.Last_Yaw_Angle = yaw_deg;
+	}
+
+	float gyro_b[3];
+	float accel_b_g[3];
+	INS_Mat3Vec3(INS_CH010_R_B_FROM_S, sample.gyro_xyz, gyro_b);
+	INS_Mat3Vec3(INS_CH010_R_B_FROM_S, sample.accel_xyz, accel_b_g);
+
+	INS_Info.Yaw_Angle = yaw_deg;
+	INS_Info.Pitch_Angle = pitch_deg;
+	INS_Info.Roll_Angle = roll_deg;
+	INS_Info.Yaw_TolAngle = yaw_deg + (float)INS_Info.YawRoundCount * 360.0f;
+
+	INS_Output.q[0] = q_wb[0];
+	INS_Output.q[1] = q_wb[1];
+	INS_Output.q[2] = q_wb[2];
+	INS_Output.q[3] = q_wb[3];
+
+	INS_Output.Yaw = yaw_deg;
+	INS_Output.Pitch = pitch_deg;
+	INS_Output.Roll = roll_deg;
+	INS_Output.YawTotalAngle = INS_Info.Yaw_TolAngle;
+
+	INS_Output.YawRad = yaw_rad;
+	INS_Output.PitchRad = pitch_rad;
+	INS_Output.RollRad = roll_rad;
+	INS_Output.YawTotalAngleRad = yaw_rad + (float)INS_Info.YawRoundCount * 2.0f * PI;
+
+	INS_Output.Gyro[IMU_GYRO_INDEX_ROLL] = gyro_b[0];
+	INS_Output.Gyro[IMU_GYRO_INDEX_PITCH] = gyro_b[1];
+	INS_Output.Gyro[IMU_GYRO_INDEX_YAW] = gyro_b[2];
+
+	INS_Output.Accel[0] = accel_b_g[0] * INS_GRAVITY_MPS2;
+	INS_Output.Accel[1] = accel_b_g[1] * INS_GRAVITY_MPS2;
+	INS_Output.Accel[2] = accel_b_g[2] * INS_GRAVITY_MPS2;
+}
+#else
 /**
   * @brief the array that contains the data of LPF2p coefficients.
   */
@@ -98,6 +291,7 @@ static void INS_Task_Init(void);
   * @brief  Control the BMI088 temperature
   */
 static void BMI088_Temp_Control(float temp);
+#endif
 
 /* USER CODE BEGIN Header_INS_Task */
 /**
@@ -111,7 +305,23 @@ void INS_Task(void const * argument)
   /* USER CODE BEGIN INS_Task */
   TickType_t INS_Task_SysTick = 0;
 
+#if INS_USE_CH010
+	memset(&INS_Info, 0, sizeof(INS_Info));
+	INS_Output.q[0] = 1.0f;
+	INS_Output.q[1] = 0.0f;
+	INS_Output.q[2] = 0.0f;
+	INS_Output.q[3] = 0.0f;
+	ins_ch010_initialized = false;
+	ins_ch010_last_frame_count = 0U;
+	Heat_Power_Control(0U);
 
+	INS_Task_SysTick = osKernelSysTick();
+	for(;;)
+	{
+		INS_UpdateFromCH010();
+		osDelayUntil(&INS_Task_SysTick, 1);
+	}
+#else
 	/* Initializes the INS_Task. */
 	INS_Task_Init();
 	
@@ -198,9 +408,11 @@ void INS_Task(void const * argument)
     osDelayUntil(&INS_Task_SysTick,1);
 		
   }
+#endif
   /* USER CODE END INS_Task */
 }
 //------------------------------------------------------------------------------
+#if !INS_USE_CH010
 /**
  * @brief Initializes the INS_Task.
  */
@@ -218,17 +430,6 @@ static void INS_Task_Init(void)
 	QuaternionEKF_Init(&Quaternion_Info,10.f, 0.001f, 1000000.f,QuaternionEKF_A_Data,QuaternionEKF_P_Data);
 }
 
-attitude_t *INS_GetOutput(void)
-{
-	return &INS_Output;
-}
-
-//------------------------------------------------------------------------------
-/**
-  * @brief  Control the BMI088 temperature
-  * @param  temp  measure of the BMI088 temperature
-  * @retval none
-  */
 static void BMI088_Temp_Control(float Temp)
 {
 	/* 无效温度不参与 PID，避免污染历史状态；加热器只接受非负有限 PWM。 */
@@ -245,6 +446,22 @@ static void BMI088_Temp_Control(float Temp)
 	}
 	VAL_LIMIT(heat_output,0.0f,TempCtrl_PID.Param.LimitOutput);
 	Heat_Power_Control((uint16_t)heat_output);
+}
+#endif
+
+attitude_t *INS_GetOutput(void)
+{
+	return &INS_Output;
+}
+
+bool INS_IsFresh(uint32_t timeout_ms)
+{
+#if INS_USE_CH010
+	return CH010_IsFresh(timeout_ms);
+#else
+	(void)timeout_ms;
+	return true;
+#endif
 }
 //------------------------------------------------------------------------------
 

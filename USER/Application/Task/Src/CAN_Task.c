@@ -38,15 +38,10 @@ static uint32_t last_loop_time_us = 0;
  	static float motor_start;
   TickType_t CAN_Task_SysTick = 0;
 	
-	while (pitch_dm_motor == NULL) 
+	while (yaw_dm_motor == NULL || pitch_small_dm_motor == NULL || pitch_big_dm_motor == NULL)
     {
-        osDelay(2); 
+        osDelay(2);
     }
-	
-//	DM_Motor_Command(pitch_dm_motor,Motor_Save_Zero_Position);    //设定电机零点
-	
-
-	DM_Motor_Enable_All();
 
   osDelay(30);	
 	for(;;)

@@ -55,7 +55,9 @@ typedef struct {
 // 声明全局变量供其他文件（如云台控制任务）调用
 extern GimbalToVision_t gimbal_tx_data;
 extern VisionToGimbal_t vision_rx_data;
+extern volatile uint32_t vision_rx_count;
 
 void MiniPC_Transmit_Info(void);
 void MiniPC_Recvive_Info(uint8_t* Buff, const uint32_t *Len);
+bool MiniPC_IsOnline(uint32_t timeout_ms);
 #endif
