@@ -51,10 +51,22 @@
 #define VISION_AIM_REACQUIRE_DELTA_RAD (4.0f * DegreesToRadians)
 #define VISION_AIM_REACQUIRE_FRAMES 3U
 
+typedef enum
+{
+    DR16_CTRL_OFFLINE       = 0U, /* 遥控器离线（默认失能，允许 VS bench 开关单轴台架调试） */
+    DR16_CTRL_ESTOP         = 1U, /* 左下：硬件急停（一票否决强制失能） */
+    DR16_CTRL_INTERLOCK     = 2U, /* 开机互锁：上电时左拨杆在 UP，需先拨回中/下解锁 */
+    DR16_CTRL_SAFE_HOLD     = 3U, /* 左中：安全保护（三轴原地锁姿，屏蔽摇杆与视觉） */
+    DR16_CTRL_MANUAL_FOLD   = 4U, /* 左上 + 右下：手动云台 + 大 Pitch 折叠坐底卸载 */
+    DR16_CTRL_MANUAL_DEPLOY = 5U, /* 左上 + 右中：手动云台 + 大 Pitch 展开锁顶 */
+    DR16_CTRL_AUTO_AIM      = 6U, /* 左上 + 右上：展开锁顶 + 视觉自瞄（听从上位机指令） */
+} DR16_Ctrl_State_e;
+
 /* DR16 摇杆满杆云台角速度（deg/s，Watch 可在线调快慢） */
 volatile float g_dr16_yaw_rate_deg_s = 80.0f;
 volatile float g_dr16_pitch_rate_deg_s = 80.0f;
 volatile float g_dr16_yaw_acc_lpf_alpha = 0.35f; /* Yaw 指令加速度一阶低通系数 (200Hz 下 0.35 约 17Hz 截止) */
+volatile DR16_Ctrl_State_e g_dr16_ctrl_state = DR16_CTRL_OFFLINE;
 volatile uint8_t g_dr16_auto_aim_active = 0U;    /* 1: 双上自瞄档激活 */
 volatile uint8_t g_dr16_vision_tracking = 0U;    /* 1: 视觉在线且有效锁定目标 */
 
@@ -298,9 +310,21 @@ static void VisionAimTracker_Update(void)
 }
 
 #if CONTROL_USE_DR16
+#define DR16_FOLD_ALIGN_RATE_RAD_S     (150.0f * DegreesToRadians) /* 折叠前 Yaw 自动归中最大角速度 (rad/s) */
+#define DR16_FOLD_ALIGN_SETTLE_TICKS   10U                         /* 对准误差达标连续保持 50ms(10*5ms) 后才允许大 Pitch 落臂 */
+#define DR16_FOLD_ALIGN_MAX_GYRO_DS    15.0f                       /* 对准判定允许的最大残余角速度 (deg/s) */
+
 static float s_dr16_prev_yaw_vel_rad_s = 0.0f;
 static float s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
-static uint8_t s_dr16_last_auto_aim = 0U;
+static uint8_t s_dr16_armed = 0U;
+static uint8_t s_dr16_yaw_boot_captured = 0U;
+static float s_dr16_yaw_boot_enc_rad = 0.0f;
+static uint8_t s_dr16_yaw_fold_aligned = 0U;
+static uint8_t s_dr16_yaw_align_cnt = 0U;
+static uint8_t s_dr16_yaw_lock_captured = 0U;
+static float s_dr16_yaw_lock_imu_rad = 0.0f;
+static DR16_Ctrl_State_e s_dr16_last_state = DR16_CTRL_OFFLINE;
+static uint8_t s_dr16_last_led_code = 0xFFU;
 
 static int16_t DR16_ApplyDeadband(int16_t raw)
 {
@@ -311,17 +335,102 @@ static int16_t DR16_ApplyDeadband(int16_t raw)
     return raw;
 }
 
+static void DR16_UpdateStatusLED(DR16_Ctrl_State_e state, uint8_t vision_tracking)
+{
+    uint8_t led_code = (uint8_t)state;
+    if ((state == DR16_CTRL_AUTO_AIM) && (vision_tracking != 0U))
+    {
+        led_code = 0x80U;
+    }
+    if (led_code == s_dr16_last_led_code)
+    {
+        return;
+    }
+    s_dr16_last_led_code = led_code;
+
+    uint8_t r = 255U, g = 0U, b = 0U;
+    switch (state)
+    {
+        case DR16_CTRL_OFFLINE:
+        case DR16_CTRL_ESTOP:
+            r = 255U; g = 0U; b = 0U;     /* 红：离线 / 急停 */
+            break;
+        case DR16_CTRL_INTERLOCK:
+            r = 255U; g = 80U; b = 0U;    /* 橙：开机互锁未解锁 */
+            break;
+        case DR16_CTRL_SAFE_HOLD:
+            r = 255U; g = 200U; b = 0U;   /* 黄：安全保护锁姿 */
+            break;
+        case DR16_CTRL_MANUAL_FOLD:
+            r = 0U; g = 220U; b = 220U;   /* 青：手动折叠坐底 */
+            break;
+        case DR16_CTRL_MANUAL_DEPLOY:
+            r = 0U; g = 255U; b = 0U;     /* 绿：手动展开起立 */
+            break;
+        case DR16_CTRL_AUTO_AIM:
+            if (vision_tracking != 0U)
+            {
+                r = 0U; g = 120U; b = 255U; /* 蓝：自瞄锁定跟踪中 */
+            }
+            else
+            {
+                r = 180U; g = 0U; b = 255U; /* 紫：自瞄待机保持 */
+            }
+            break;
+        default:
+            break;
+    }
+    WS2812B_SetPixelColor(0, r, g, b);
+    WS2812B_Show();
+}
+
+static void DR16_SetZeroForceOutputs(uint8_t rc_estop, DR16_Ctrl_State_e state)
+{
+    gimbal_enabled = false;
+    gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    gimbal_cmd_send.big_pitch_state = GIMBAL_BIG_PITCH_HOLD;
+    gimbal_cmd_send.rc_estop = rc_estop;
+    gimbal_cmd_send.yaw_vel = 0.0f;
+    gimbal_cmd_send.yaw_acc = 0.0f;
+    gimbal_cmd_send.pitch_vel = 0.0f;
+    gimbal_cmd_send.pitch_acc = 0.0f;
+    s_dr16_prev_yaw_vel_rad_s = 0.0f;
+    s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+    s_dr16_yaw_fold_aligned = 0U;
+    s_dr16_yaw_align_cnt = 0U;
+    s_dr16_yaw_lock_captured = 0U;
+    g_dr16_ctrl_state = state;
+    g_dr16_auto_aim_active = 0U;
+    g_dr16_vision_tracking = 0U;
+    VisionAimTracker_Reset();
+    s_dr16_last_state = state;
+    last_gimbal_mode = GIMBAL_ZERO_FORCE;
+    DR16_UpdateStatusLED(state, 0U);
+}
+
 /**
- * @brief DR16 遥控器控制逻辑
+ * @brief DR16 遥控器云台行为控制状态机
  * @note  DR16.c 中 switch_value[1] 为左拨杆 (bits 7:6)，switch_value[0] 为右拨杆 (bits 5:4)：
- *        - 左 UP + 右 DOWN：手动云台移动模式 (ch0 控 Yaw，ch1 控小 Pitch，大 Pitch 自动展开顶限位)；
- *        - 左 UP + 右 UP  ：视觉自瞄模式 (保留三轴使能/大 Pitch 顶限位/重力补偿/Yaw 前馈等全部云台逻辑，
- *                           单圈 vision_rx_data.yaw 按最短路径展开到多圈目标角，无目标时稳态保持)；
- *        - 其余档位       ：安全失能 (GIMBAL_ZERO_FORCE)。
+ *        - 遥控器离线      ：安全失能 (不封锁 VS bench 单轴台架调试开关，重连后强制重新互锁)；
+ *        - 左 DOWN + 任意  ：硬件急停 (一票否决强制 0xFD 脱力)；
+ *        - 左 MID  + 任意  ：安全保护 (三轴原地锁姿，屏蔽摇杆与视觉)；
+ *        - 左 UP   + 右 DOWN：手动模式 + 大 Pitch 一键折叠坐底卸载 (0 发热)；
+ *        - 左 UP   + 右 MID ：手动模式 + 大 Pitch 一键展开锁顶；
+ *        - 左 UP   + 右 UP  ：大 Pitch 展开锁顶 + 视觉自瞄 (完全听从上位机指令，无目标原地稳态保持)。
  */
 static void DR16_ControlSet(void)
 {
     const DR16_Info_t *rc = DR16_GetInfo();
+
+    /* 上电收到首帧有效 Yaw 电机回包时记录初始角度作为本轮折叠基准，不写死绝对位置 */
+    if ((s_dr16_yaw_boot_captured == 0U) &&
+        (yaw_dm_motor != NULL) &&
+        (yaw_dm_motor->Data.rx_count > 0U) &&
+        isfinite(yaw_dm_motor->Data.Position))
+    {
+        s_dr16_yaw_boot_enc_rad = yaw_dm_motor->Data.Position;
+        s_dr16_yaw_boot_captured = 1U;
+    }
 
     shoot_cmd_send.bullet_speed = (Bullet_Speed_e)25;
     shoot_cmd_send.shoot_mode = SHOOT_OFF;
@@ -332,19 +441,8 @@ static void DR16_ControlSet(void)
     if ((rc == NULL) || !DR16_IsOnline())
     {
         robot_state = ROBOT_STOP;
-        gimbal_enabled = false;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
-        gimbal_cmd_send.yaw_vel = 0.0f;
-        gimbal_cmd_send.yaw_acc = 0.0f;
-        gimbal_cmd_send.pitch_vel = 0.0f;
-        gimbal_cmd_send.pitch_acc = 0.0f;
-        s_dr16_prev_yaw_vel_rad_s = 0.0f;
-        s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
-        s_dr16_last_auto_aim = 0U;
-        g_dr16_auto_aim_active = 0U;
-        g_dr16_vision_tracking = 0U;
-        VisionAimTracker_Reset();
-        last_gimbal_mode = GIMBAL_ZERO_FORCE;
+        s_dr16_armed = 0U;
+        DR16_SetZeroForceOutputs(0U, DR16_CTRL_OFFLINE);
         return;
     }
 
@@ -352,106 +450,312 @@ static void DR16_ControlSet(void)
 
     uint8_t left_sw = rc->data.switch_value[1];
     uint8_t right_sw = rc->data.switch_value[0];
-    bool pantile_move_mode = (left_sw == DR16_SWITCH_UP) && (right_sw == DR16_SWITCH_DOWN);
-    bool auto_aim_mode = (left_sw == DR16_SWITCH_UP) && (right_sw == DR16_SWITCH_UP);
 
-    if (auto_aim_mode && INS_IsFresh(GIMBAL_IMU_TIMEOUT_MS))
+    /* 1. 最高优先级：左拨杆 DOWN = 硬件急停，并完成开机互锁解锁 */
+    if (left_sw == DR16_SWITCH_DOWN)
     {
-        if ((last_gimbal_mode != GIMBAL_GYRO_MODE) || (s_dr16_last_auto_aim == 0U))
-        {
-            /* 切入双上自瞄档瞬间先锁定当前 IMU 姿态，等待连续有效视觉帧后再平滑切入跟踪 */
-            VisionAimTracker_EnterHoldCurrent();
-            s_dr16_prev_yaw_vel_rad_s = 0.0f;
-            s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
-        }
-
-        VisionAimTracker_Update();
-        gimbal_cmd_send.yaw = vision_aim_tracker.hold_yaw_rad;
-        gimbal_cmd_send.pitch = Control_ClampPitchRad(vision_aim_tracker.hold_pitch_rad);
-
-        if (vision_aim_tracker.tracking_valid)
-        {
-            gimbal_cmd_send.yaw_vel = isfinite(vision_rx_data.yaw_vel) ? vision_rx_data.yaw_vel : 0.0f;
-            gimbal_cmd_send.yaw_acc = isfinite(vision_rx_data.yaw_acc) ? vision_rx_data.yaw_acc : 0.0f;
-            gimbal_cmd_send.pitch_vel = isfinite(vision_rx_data.pitch_vel) ? vision_rx_data.pitch_vel : 0.0f;
-            gimbal_cmd_send.pitch_acc = isfinite(vision_rx_data.pitch_acc) ? vision_rx_data.pitch_acc : 0.0f;
-        }
-        else
-        {
-            gimbal_cmd_send.yaw_vel = 0.0f;
-            gimbal_cmd_send.yaw_acc = 0.0f;
-            gimbal_cmd_send.pitch_vel = 0.0f;
-            gimbal_cmd_send.pitch_acc = 0.0f;
-        }
-
-        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-        gimbal_enabled = true;
-        s_dr16_last_auto_aim = 1U;
-        g_dr16_auto_aim_active = 1U;
-        g_dr16_vision_tracking = vision_aim_tracker.tracking_valid ? 1U : 0U;
+        s_dr16_armed = 1U;
+        DR16_SetZeroForceOutputs(1U, DR16_CTRL_ESTOP);
+        return;
     }
-    else if (pantile_move_mode && INS_IsFresh(GIMBAL_IMU_TIMEOUT_MS))
+
+    /* 2. 左拨杆 MID = 安全保护（原地锁姿，屏蔽摇杆与视觉），同样完成互锁解锁 */
+    if (left_sw == DR16_SWITCH_MIDDLE)
     {
-        attitude_t *imu = INS_GetOutput();
-        if ((last_gimbal_mode != GIMBAL_GYRO_MODE) || (s_dr16_last_auto_aim != 0U))
+        s_dr16_armed = 1U;
+        if (!INS_IsFresh(GIMBAL_IMU_TIMEOUT_MS))
         {
-            /* 切入手动云台移动模式瞬间同步当前 IMU 姿态，避免突跳 */
+            DR16_SetZeroForceOutputs(1U, DR16_CTRL_ESTOP);
+            return;
+        }
+
+        if (s_dr16_last_state != DR16_CTRL_SAFE_HOLD)
+        {
+            attitude_t *imu = INS_GetOutput();
             gimbal_cmd_send.yaw = imu->YawTotalAngleRad;
             gimbal_cmd_send.pitch = Control_ClampPitchRad(imu->PitchRad);
             s_dr16_prev_yaw_vel_rad_s = 0.0f;
             s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            s_dr16_yaw_fold_aligned = 0U;
+            s_dr16_yaw_align_cnt = 0U;
+            s_dr16_yaw_lock_captured = 0U;
             VisionAimTracker_Reset();
         }
 
-        int16_t ch0 = DR16_ApplyDeadband(rc->data.channel[0]); /* 右摇杆左右: 左负右正 */
-        int16_t ch1 = DR16_ApplyDeadband(rc->data.channel[1]); /* 右摇杆上下: 上正下负 */
+        gimbal_cmd_send.yaw_vel = 0.0f;
+        gimbal_cmd_send.yaw_acc = 0.0f;
+        gimbal_cmd_send.pitch_vel = 0.0f;
+        gimbal_cmd_send.pitch_acc = 0.0f;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        gimbal_cmd_send.big_pitch_state = GIMBAL_BIG_PITCH_HOLD;
+        gimbal_cmd_send.rc_estop = 0U;
+        gimbal_enabled = true;
+        g_dr16_ctrl_state = DR16_CTRL_SAFE_HOLD;
+        g_dr16_auto_aim_active = 0U;
+        g_dr16_vision_tracking = 0U;
+        s_dr16_last_state = DR16_CTRL_SAFE_HOLD;
+        last_gimbal_mode = GIMBAL_GYRO_MODE;
+        DR16_UpdateStatusLED(DR16_CTRL_SAFE_HOLD, 0U);
+        return;
+    }
 
-        /* ch0 左打 (<0) -> Yaw 增大(左转); ch1 上推 (>0) -> FLU Pitch 减小(抬头) */
+    /* 3. 左拨杆 UP：必须先经过开机防误触互锁且 IMU 新鲜 */
+    if ((left_sw != DR16_SWITCH_UP) || (s_dr16_armed == 0U) || !INS_IsFresh(GIMBAL_IMU_TIMEOUT_MS))
+    {
+        DR16_Ctrl_State_e err_state = (s_dr16_armed == 0U) ? DR16_CTRL_INTERLOCK : DR16_CTRL_ESTOP;
+        DR16_SetZeroForceOutputs(1U, err_state);
+        return;
+    }
+
+    /* 预读 Yaw 编码器与大 Pitch 位置，用于双向机械防呆联锁 */
+    bool yaw_enc_ok = (s_dr16_yaw_boot_captured != 0U) &&
+                      (yaw_dm_motor != NULL) &&
+                      (yaw_dm_motor->Data.rx_count > 0U) &&
+                      isfinite(yaw_dm_motor->Data.Position);
+    bool big_pos_ok = (pitch_big_dm_motor != NULL) &&
+                      (pitch_big_dm_motor->Data.rx_count > 0U) &&
+                      isfinite(pitch_big_dm_motor->Data.Position);
+    float big_pitch_pos = big_pos_ok ? pitch_big_dm_motor->Data.Position : 0.0f;
+    bool yaw_free_to_move = big_pos_ok && (big_pitch_pos >= GIMBAL_PITCH_BIG_YAW_UNLOCK_RAD);
+
+    if (right_sw == DR16_SWITCH_UP)
+    {
+        /* 左上 + 右上：展开且视觉自瞄（反向联锁：大 Pitch 未抬过 0.85 rad 前原地锁死 Yaw 绝不转动） */
+        attitude_t *imu = INS_GetOutput();
+        s_dr16_yaw_fold_aligned = 0U;
+        s_dr16_yaw_align_cnt = 0U;
+
+        if (!yaw_free_to_move)
+        {
+            if (s_dr16_yaw_lock_captured == 0U)
+            {
+                s_dr16_yaw_lock_imu_rad = imu->YawTotalAngleRad;
+                s_dr16_yaw_lock_captured = 1U;
+            }
+            VisionAimTracker_EnterHoldCurrent();
+            gimbal_cmd_send.yaw = s_dr16_yaw_lock_imu_rad;
+            gimbal_cmd_send.pitch = Control_ClampPitchRad(imu->PitchRad);
+            gimbal_cmd_send.yaw_vel = 0.0f;
+            gimbal_cmd_send.yaw_acc = 0.0f;
+            gimbal_cmd_send.pitch_vel = 0.0f;
+            gimbal_cmd_send.pitch_acc = 0.0f;
+            s_dr16_prev_yaw_vel_rad_s = 0.0f;
+            s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            g_dr16_vision_tracking = 0U;
+        }
+        else
+        {
+            s_dr16_yaw_lock_captured = 0U;
+            if (s_dr16_last_state != DR16_CTRL_AUTO_AIM)
+            {
+                VisionAimTracker_EnterHoldCurrent();
+                s_dr16_prev_yaw_vel_rad_s = 0.0f;
+                s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            }
+
+            VisionAimTracker_Update();
+            gimbal_cmd_send.yaw = vision_aim_tracker.hold_yaw_rad;
+            gimbal_cmd_send.pitch = Control_ClampPitchRad(vision_aim_tracker.hold_pitch_rad);
+
+            if (vision_aim_tracker.tracking_valid)
+            {
+                gimbal_cmd_send.yaw_vel = isfinite(vision_rx_data.yaw_vel) ? vision_rx_data.yaw_vel : 0.0f;
+                gimbal_cmd_send.yaw_acc = isfinite(vision_rx_data.yaw_acc) ? vision_rx_data.yaw_acc : 0.0f;
+                gimbal_cmd_send.pitch_vel = isfinite(vision_rx_data.pitch_vel) ? vision_rx_data.pitch_vel : 0.0f;
+                gimbal_cmd_send.pitch_acc = isfinite(vision_rx_data.pitch_acc) ? vision_rx_data.pitch_acc : 0.0f;
+            }
+            else
+            {
+                gimbal_cmd_send.yaw_vel = 0.0f;
+                gimbal_cmd_send.yaw_acc = 0.0f;
+                gimbal_cmd_send.pitch_vel = 0.0f;
+                gimbal_cmd_send.pitch_acc = 0.0f;
+            }
+            g_dr16_vision_tracking = vision_aim_tracker.tracking_valid ? 1U : 0U;
+        }
+
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        gimbal_cmd_send.big_pitch_state = GIMBAL_BIG_PITCH_DEPLOY;
+        gimbal_cmd_send.rc_estop = 0U;
+        gimbal_enabled = true;
+        g_dr16_ctrl_state = DR16_CTRL_AUTO_AIM;
+        g_dr16_auto_aim_active = 1U;
+        s_dr16_last_state = DR16_CTRL_AUTO_AIM;
+        last_gimbal_mode = GIMBAL_GYRO_MODE;
+        DR16_UpdateStatusLED(DR16_CTRL_AUTO_AIM, g_dr16_vision_tracking);
+    }
+    else if (right_sw == DR16_SWITCH_DOWN)
+    {
+        /* 左上 + 右下：联锁一键折叠（以电机上电初始角 s_dr16_yaw_boot_enc_rad 为唯一折叠基准）
+         * Step 1: 大 Pitch 处于安全高度以上时，屏蔽 Yaw 摇杆，大 Pitch 暂不动，Yaw 按最短路径平滑回到上电初始角；
+         * Step 2: 连续 50ms 确认 |err|<=3° 且停稳后放行大 Pitch 折叠坐底；大 Pitch 低于 0.85 rad 后原地锁死 Yaw 绝不转动。 */
+        attitude_t *imu = INS_GetOutput();
+        if (s_dr16_last_state != DR16_CTRL_MANUAL_FOLD)
+        {
+            gimbal_cmd_send.yaw = imu->YawTotalAngleRad;
+            if (s_dr16_last_state != DR16_CTRL_MANUAL_DEPLOY)
+            {
+                gimbal_cmd_send.pitch = Control_ClampPitchRad(imu->PitchRad);
+            }
+            s_dr16_prev_yaw_vel_rad_s = 0.0f;
+            s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            s_dr16_yaw_fold_aligned = (!yaw_free_to_move) ? 1U : 0U;
+            s_dr16_yaw_align_cnt = 0U;
+            s_dr16_yaw_lock_captured = 0U;
+            VisionAimTracker_Reset();
+        }
+
+        /* 折叠期间仅允许右摇杆 ch1 微调小 Pitch，Yaw 完全由归中联锁接管 */
+        int16_t ch1 = DR16_ApplyDeadband(rc->data.channel[1]);
+        float pitch_vel_cmd_rad_s = -((float)ch1 / 660.0f) * (g_dr16_pitch_rate_deg_s * DegreesToRadians);
+        gimbal_cmd_send.pitch = Control_ClampPitchRad(gimbal_cmd_send.pitch + pitch_vel_cmd_rad_s * CONTROL_TASK_PERIOD_S);
+
+        if (!yaw_free_to_move)
+        {
+            /* 大 Pitch 已低于安全高度：Yaw 原地锁死绝不再主动旋转，防止别住折叠臂 */
+            if (s_dr16_yaw_lock_captured == 0U)
+            {
+                s_dr16_yaw_lock_imu_rad = imu->YawTotalAngleRad;
+                s_dr16_yaw_lock_captured = 1U;
+            }
+            gimbal_cmd_send.yaw = s_dr16_yaw_lock_imu_rad;
+            s_dr16_yaw_fold_aligned = 1U;
+        }
+        else if (yaw_enc_ok)
+        {
+            s_dr16_yaw_lock_captured = 0U;
+            float yaw_align_err_rad = Control_WrapAngleDiffRad(s_dr16_yaw_boot_enc_rad - yaw_dm_motor->Data.Position);
+            float fold_yaw_target_rad = imu->YawTotalAngleRad + yaw_align_err_rad;
+            float max_step = DR16_FOLD_ALIGN_RATE_RAD_S * CONTROL_TASK_PERIOD_S;
+            float cmd_err = fold_yaw_target_rad - gimbal_cmd_send.yaw;
+
+            if (cmd_err > max_step)
+            {
+                gimbal_cmd_send.yaw += max_step;
+            }
+            else if (cmd_err < -max_step)
+            {
+                gimbal_cmd_send.yaw -= max_step;
+            }
+            else
+            {
+                gimbal_cmd_send.yaw = fold_yaw_target_rad;
+            }
+
+            if (s_dr16_yaw_fold_aligned == 0U)
+            {
+                if ((fabsf(yaw_align_err_rad) <= GIMBAL_YAW_FOLD_ALIGN_TOL_RAD) &&
+                    (fabsf(imu->Gyro[IMU_GYRO_INDEX_YAW]) <= DR16_FOLD_ALIGN_MAX_GYRO_DS))
+                {
+                    if (s_dr16_yaw_align_cnt < DR16_FOLD_ALIGN_SETTLE_TICKS)
+                    {
+                        s_dr16_yaw_align_cnt++;
+                    }
+                    if (s_dr16_yaw_align_cnt >= DR16_FOLD_ALIGN_SETTLE_TICKS)
+                    {
+                        s_dr16_yaw_fold_aligned = 1U;
+                    }
+                }
+                else
+                {
+                    s_dr16_yaw_align_cnt = 0U;
+                }
+            }
+        }
+        else
+        {
+            gimbal_cmd_send.yaw = imu->YawTotalAngleRad;
+            s_dr16_yaw_fold_aligned = 0U;
+            s_dr16_yaw_align_cnt = 0U;
+        }
+
+        gimbal_cmd_send.yaw_vel = 0.0f;
+        gimbal_cmd_send.yaw_acc = 0.0f;
+        gimbal_cmd_send.pitch_vel = pitch_vel_cmd_rad_s;
+        gimbal_cmd_send.pitch_acc = 0.0f;
+        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        gimbal_cmd_send.big_pitch_state = (s_dr16_yaw_fold_aligned != 0U)
+                                              ? GIMBAL_BIG_PITCH_FOLD
+                                              : GIMBAL_BIG_PITCH_HOLD;
+        gimbal_cmd_send.rc_estop = 0U;
+        gimbal_enabled = true;
+        g_dr16_ctrl_state = DR16_CTRL_MANUAL_FOLD;
+        g_dr16_auto_aim_active = 0U;
+        g_dr16_vision_tracking = 0U;
+        s_dr16_last_state = DR16_CTRL_MANUAL_FOLD;
+        last_gimbal_mode = GIMBAL_GYRO_MODE;
+        DR16_UpdateStatusLED(DR16_CTRL_MANUAL_FOLD, 0U);
+    }
+    else if (right_sw == DR16_SWITCH_MIDDLE)
+    {
+        /* 左上 + 右中：手动展开（反向联锁：大 Pitch 未抬过 0.85 rad 前原地锁死 Yaw 绝不转动） */
+        attitude_t *imu = INS_GetOutput();
+        s_dr16_yaw_fold_aligned = 0U;
+        s_dr16_yaw_align_cnt = 0U;
+
+        if ((s_dr16_last_state != DR16_CTRL_MANUAL_DEPLOY) && (s_dr16_last_state != DR16_CTRL_MANUAL_FOLD))
+        {
+            gimbal_cmd_send.yaw = imu->YawTotalAngleRad;
+            gimbal_cmd_send.pitch = Control_ClampPitchRad(imu->PitchRad);
+            s_dr16_prev_yaw_vel_rad_s = 0.0f;
+            s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            s_dr16_yaw_lock_captured = 0U;
+            VisionAimTracker_Reset();
+        }
+
+        int16_t ch0 = yaw_free_to_move ? DR16_ApplyDeadband(rc->data.channel[0]) : 0; /* 未抬过安全高度前屏蔽 Yaw 摇杆 */
+        int16_t ch1 = DR16_ApplyDeadband(rc->data.channel[1]);
+
         float yaw_vel_cmd_rad_s = -((float)ch0 / 660.0f) * (g_dr16_yaw_rate_deg_s * DegreesToRadians);
         float pitch_vel_cmd_rad_s = -((float)ch1 / 660.0f) * (g_dr16_pitch_rate_deg_s * DegreesToRadians);
 
-        gimbal_cmd_send.yaw += yaw_vel_cmd_rad_s * CONTROL_TASK_PERIOD_S;
-        gimbal_cmd_send.pitch = Control_ClampPitchRad(gimbal_cmd_send.pitch + pitch_vel_cmd_rad_s * CONTROL_TASK_PERIOD_S);
-
-        /* 生成供 Yaw 前馈使用的期望角速度 (rad/s) 与一阶滤波期望角加速度 (rad/s^2) */
-        float raw_yaw_acc = (yaw_vel_cmd_rad_s - s_dr16_prev_yaw_vel_rad_s) / CONTROL_TASK_PERIOD_S;
-        s_dr16_prev_yaw_vel_rad_s = yaw_vel_cmd_rad_s;
-        float acc_alpha = g_dr16_yaw_acc_lpf_alpha;
-        if (acc_alpha < 0.05f) acc_alpha = 0.05f;
-        else if (acc_alpha > 1.0f) acc_alpha = 1.0f;
-        s_dr16_yaw_acc_lpf_rad_s2 += acc_alpha * (raw_yaw_acc - s_dr16_yaw_acc_lpf_rad_s2);
-        if ((ch0 == 0) && (fabsf(s_dr16_yaw_acc_lpf_rad_s2) < 0.05f))
+        if (!yaw_free_to_move)
         {
+            if (s_dr16_yaw_lock_captured == 0U)
+            {
+                s_dr16_yaw_lock_imu_rad = imu->YawTotalAngleRad;
+                s_dr16_yaw_lock_captured = 1U;
+            }
+            gimbal_cmd_send.yaw = s_dr16_yaw_lock_imu_rad;
+            s_dr16_prev_yaw_vel_rad_s = 0.0f;
             s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
         }
+        else
+        {
+            s_dr16_yaw_lock_captured = 0U;
+            gimbal_cmd_send.yaw += yaw_vel_cmd_rad_s * CONTROL_TASK_PERIOD_S;
+            float raw_yaw_acc = (yaw_vel_cmd_rad_s - s_dr16_prev_yaw_vel_rad_s) / CONTROL_TASK_PERIOD_S;
+            s_dr16_prev_yaw_vel_rad_s = yaw_vel_cmd_rad_s;
+            float acc_alpha = g_dr16_yaw_acc_lpf_alpha;
+            if (acc_alpha < 0.05f) acc_alpha = 0.05f;
+            else if (acc_alpha > 1.0f) acc_alpha = 1.0f;
+            s_dr16_yaw_acc_lpf_rad_s2 += acc_alpha * (raw_yaw_acc - s_dr16_yaw_acc_lpf_rad_s2);
+            if ((ch0 == 0) && (fabsf(s_dr16_yaw_acc_lpf_rad_s2) < 0.05f))
+            {
+                s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
+            }
+        }
 
+        gimbal_cmd_send.pitch = Control_ClampPitchRad(gimbal_cmd_send.pitch + pitch_vel_cmd_rad_s * CONTROL_TASK_PERIOD_S);
         gimbal_cmd_send.yaw_vel = yaw_vel_cmd_rad_s;
         gimbal_cmd_send.yaw_acc = s_dr16_yaw_acc_lpf_rad_s2;
         gimbal_cmd_send.pitch_vel = pitch_vel_cmd_rad_s;
         gimbal_cmd_send.pitch_acc = 0.0f;
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        gimbal_cmd_send.big_pitch_state = GIMBAL_BIG_PITCH_DEPLOY;
+        gimbal_cmd_send.rc_estop = 0U;
         gimbal_enabled = true;
-        s_dr16_last_auto_aim = 0U;
+        g_dr16_ctrl_state = DR16_CTRL_MANUAL_DEPLOY;
         g_dr16_auto_aim_active = 0U;
         g_dr16_vision_tracking = 0U;
+        s_dr16_last_state = DR16_CTRL_MANUAL_DEPLOY;
+        last_gimbal_mode = GIMBAL_GYRO_MODE;
+        DR16_UpdateStatusLED(DR16_CTRL_MANUAL_DEPLOY, 0U);
     }
     else
     {
-        gimbal_enabled = false;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
-        gimbal_cmd_send.yaw_vel = 0.0f;
-        gimbal_cmd_send.yaw_acc = 0.0f;
-        gimbal_cmd_send.pitch_vel = 0.0f;
-        gimbal_cmd_send.pitch_acc = 0.0f;
-        s_dr16_prev_yaw_vel_rad_s = 0.0f;
-        s_dr16_yaw_acc_lpf_rad_s2 = 0.0f;
-        s_dr16_last_auto_aim = 0U;
-        g_dr16_auto_aim_active = 0U;
-        g_dr16_vision_tracking = 0U;
-        VisionAimTracker_Reset();
+        DR16_SetZeroForceOutputs(1U, DR16_CTRL_ESTOP);
     }
-
-    last_gimbal_mode = gimbal_cmd_send.gimbal_mode;
 }
 #else
 

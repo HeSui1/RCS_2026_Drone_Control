@@ -74,7 +74,7 @@ volatile float g_gimbal_yaw_target_deg = 0.0f;
 volatile float g_gimbal_yaw_target_speed_deg_s = 0.0f;
 volatile float g_gimbal_yaw_ff_torque_nm = 0.0f;
 volatile uint8_t g_gimbal_yaw_ff_enable = 1U;
-volatile float g_gimbal_yaw_coulomb_ff_nm = 0.15f;
+volatile float g_gimbal_yaw_coulomb_ff_nm = 0.18f;
 volatile float g_gimbal_yaw_viscous_ff = 0.0f;
 volatile float g_gimbal_yaw_fric_vel_th_ds = 8.0f;
 volatile uint8_t g_gimbal_yaw_settle_bleed_en = 1U;
@@ -97,10 +97,15 @@ static uint32_t s_wave_start_ms = 0U;
 static uint32_t s_speed_wave_flip_ms = 0U;
 static int8_t s_speed_wave_sign = 1;
 static uint8_t s_yaw_was_active = 0U;
+static uint8_t s_yaw_last_test_mode = 0xFFU;
+static uint32_t s_yaw_sine_start_ms = 0U;
+static float s_yaw_sine_center_deg = 0.0f;
 static uint8_t s_big_pitch_holding_stop = 0U;
 static uint8_t s_big_pitch_resting_fold = 0U;
 static float s_big_pitch_unload_ratio = 1.0f;
 static uint8_t s_big_pitch_was_active = 0U;
+static uint8_t s_big_pitch_was_hold_mode = 0U;
+static float s_big_pitch_hold_pos = 0.0f;
 static float s_big_pitch_cmd_pos = 0.0f;
 static float s_big_pitch_cmd_vel = 0.0f;
 static uint32_t s_big_pitch_last_ms = 0U;
@@ -187,12 +192,12 @@ static const PID_Init_Config_s gimbal_yaw_angle_pid_f405 = {
 };
 
 static const PID_Init_Config_s gimbal_yaw_speed_pid_f405 = {
-    /* Kp=0 由达妙原生 NativeKd=2.5 承担，Ki 积分克服滑环与静摩擦（限幅 ±0.65 Nm） */
+    /* Kp=0 由达妙原生 NativeKd=2.5 承担，Ki=0.03 克服滑环与同步带静摩擦（限幅 ±0.65 Nm） */
     .Kp = 0.0f,
-    .Ki = GIMBAL_F405_YAW_SPD_KI_NM_RAD * DegreesToRadians,
+    .Ki = GIMBAL_F405_YAW_SPD_KI_NM_DEG,
     .Kd = 0.0f,
     .MaxOut = 2.5f,
-    .DeadBand = GIMBAL_F405_YAW_SPD_DB_RAD_S * RadiansToDegrees,
+    .DeadBand = 0.0f,
     .IntegralLimit = GIMBAL_F405_YAW_SPD_I_LIM_NM,
     .Improve = PID_Integral_Limit | PID_Trapezoid_Intergral,
 };
@@ -309,7 +314,7 @@ static void Gimbal_UpdateSmallPitchLock(uint8_t enable_requested)
     }
     else
     {
-        uint8_t mode = g_gimbal_pitch_test_mode;
+        uint8_t mode = (rc_gimbal_active != 0U) ? GIMBAL_PITCH_TEST_NORMAL : g_gimbal_pitch_test_mode;
         if (mode != s_last_pitch_test_mode)
         {
             /* 从速度方波退出回正常模式时同步目标角到当前角，防止猛甩回旧目标 */
@@ -418,7 +423,7 @@ static void Gimbal_UpdateSmallPitchLock(uint8_t enable_requested)
             g_gimbal_pitch_dbg.lock_active = 1U;
             g_gimbal_pitch_dbg.speed_only_active = 0U;
         }
-        else if (g_gimbal_pitch_speed_test_enable != 0U)
+        else if ((rc_gimbal_active == 0U) && (g_gimbal_pitch_speed_test_enable != 0U))
         {
             /* 模式 0 下兼容手动速度环测试（直接改 g_gimbal_pitch_target_speed_deg_s） */
             float speed_ref = Gimbal_Clamp(g_gimbal_pitch_target_speed_deg_s,
@@ -437,9 +442,18 @@ static void Gimbal_UpdateSmallPitchLock(uint8_t enable_requested)
         }
         else
         {
-            /* 模式 0：正常角度+速度双环闭环（水平锁定 / 手动改 g_gimbal_pitch_target_deg） */
+            /* 模式 0：正常角度+速度双环闭环（水平锁定 / 手动改目标角 / 遥控与视觉自瞄含速度前馈） */
+            float pitch_vel_ff_deg_s = 0.0f;
+            if ((rc_gimbal_active != 0U) && isfinite(gimbal_cmd_recv.pitch_vel))
+            {
+                float v_gain = Gimbal_Clamp(gimbal_pitch_vel_ff_gain, 0.0f, 1.5f);
+                pitch_vel_ff_deg_s = Gimbal_Clamp(v_gain * (gimbal_cmd_recv.pitch_vel * RadiansToDegrees),
+                                                  -250.0f,
+                                                  250.0f);
+            }
+            g_gimbal_pitch_dbg.vel_ff_deg_s = pitch_vel_ff_deg_s;
             DM_Motor_Set_Speed_Only_Target(pitch_small_dm_motor, 0U, 0.0f);
-            DM_Motor_Set_Target_Feedforward(pitch_small_dm_motor, 0.0f, grav_ff_nm);
+            DM_Motor_Set_Target_Feedforward(pitch_small_dm_motor, pitch_vel_ff_deg_s, grav_ff_nm);
             DM_Motor_Set_Target_Angle(pitch_small_dm_motor, target_deg);
             DM_Motor_Set_ClosedLoop_Enable(pitch_small_dm_motor, 1U);
             g_gimbal_pitch_dbg.lock_active = 1U;
@@ -490,6 +504,7 @@ static void Gimbal_UpdateYawLock(uint8_t enable_requested)
     if ((enable_requested == 0U) || (yaw_lock_en == 0U) || !motor_ready)
     {
         s_yaw_was_active = 0U;
+        s_yaw_last_test_mode = 0xFFU;
         DM_Motor_Set_Speed_Only_Target(yaw_dm_motor, 0U, 0.0f);
         DM_Motor_Set_ClosedLoop_Enable(yaw_dm_motor, 0U);
         DM_Motor_Set_Target_Feedforward(yaw_dm_motor, 0.0f, 0.0f);
@@ -509,6 +524,7 @@ static void Gimbal_UpdateYawLock(uint8_t enable_requested)
         /* IMU 掉线时切入纯阻尼零速保护 */
         float safe_kd = Gimbal_Clamp(yaw_dm_motor->NativeKd, 0.0f, 5.0f);
         s_yaw_was_active = 0U;
+        s_yaw_last_test_mode = 0xFFU;
         DM_Motor_Set_Speed_Only_Target(yaw_dm_motor, 0U, 0.0f);
         DM_Motor_Set_ClosedLoop_Enable(yaw_dm_motor, 0U);
         DM_Motor_Set_Target_Feedforward(yaw_dm_motor, 0.0f, 0.0f);
@@ -528,9 +544,25 @@ static void Gimbal_UpdateYawLock(uint8_t enable_requested)
         {
             g_gimbal_yaw_target_deg = measure_deg;
             s_yaw_was_active = 1U;
+            s_yaw_last_test_mode = 0xFFU;
         }
 
-        if (g_gimbal_yaw_test_mode != 0U)
+        uint8_t yaw_mode = (rc_gimbal_active != 0U) ? 0U : g_gimbal_yaw_test_mode;
+        if (yaw_mode != s_yaw_last_test_mode)
+        {
+            if (yaw_mode == 2U)
+            {
+                s_yaw_sine_center_deg = measure_deg;
+                s_yaw_sine_start_ms = HAL_GetTick();
+            }
+            else if ((s_yaw_last_test_mode == 2U) && (yaw_mode == 0U))
+            {
+                g_gimbal_yaw_target_deg = measure_deg;
+            }
+            s_yaw_last_test_mode = yaw_mode;
+        }
+
+        if (yaw_mode == 1U)
         {
             /* 速度测试期间持续让目标角跟随当前角，退出时无缝切回角度锁定不回甩 */
             g_gimbal_yaw_target_deg = measure_deg;
@@ -552,22 +584,39 @@ static void Gimbal_UpdateYawLock(uint8_t enable_requested)
         }
         else
         {
-            float raw_yaw_deg = (rc_gimbal_active != 0U)
-                                    ? (gimbal_cmd_recv.yaw * RadiansToDegrees)
-                                    : g_gimbal_yaw_target_deg;
-            float target_deg = isfinite(raw_yaw_deg) ? raw_yaw_deg : measure_deg;
-            if (rc_gimbal_active != 0U)
+            float target_deg;
+            float ref_vel_rad_s;
+            float ref_acc_rad_s2;
+            if (yaw_mode == 2U)
             {
+                /* 模式 2：以切入角度为中心的正弦波变速旋转验收 (±30°, 0.5Hz)，同步生成解析速度与加速度前馈 */
+                const float sine_amp_deg = 30.0f;
+                const float sine_omega = 2.0f * PI * 0.5f;
+                float t_s = (float)(HAL_GetTick() - s_yaw_sine_start_ms) * 0.001f;
+                float phase = sine_omega * t_s;
+                float amp_rad = sine_amp_deg * DegreesToRadians;
+                target_deg = s_yaw_sine_center_deg + sine_amp_deg * sinf(phase);
+                ref_vel_rad_s = amp_rad * sine_omega * cosf(phase);
+                ref_acc_rad_s2 = -amp_rad * sine_omega * sine_omega * sinf(phase);
                 g_gimbal_yaw_target_deg = target_deg;
             }
-
-            /* 三项前馈计算：1) 速度前馈(消跟踪滞后) 2) 惯量/加速度前馈(消起步与刹停冲量) 3) 滑环摩擦前馈(解放积分) */
-            float ref_vel_rad_s = ((rc_gimbal_active != 0U) && isfinite(gimbal_cmd_recv.yaw_vel))
-                                      ? gimbal_cmd_recv.yaw_vel
-                                      : 0.0f;
-            float ref_acc_rad_s2 = ((rc_gimbal_active != 0U) && isfinite(gimbal_cmd_recv.yaw_acc))
-                                       ? gimbal_cmd_recv.yaw_acc
-                                       : 0.0f;
+            else
+            {
+                float raw_yaw_deg = (rc_gimbal_active != 0U)
+                                        ? (gimbal_cmd_recv.yaw * RadiansToDegrees)
+                                        : g_gimbal_yaw_target_deg;
+                target_deg = isfinite(raw_yaw_deg) ? raw_yaw_deg : measure_deg;
+                if (rc_gimbal_active != 0U)
+                {
+                    g_gimbal_yaw_target_deg = target_deg;
+                }
+                ref_vel_rad_s = ((rc_gimbal_active != 0U) && isfinite(gimbal_cmd_recv.yaw_vel))
+                                    ? gimbal_cmd_recv.yaw_vel
+                                    : 0.0f;
+                ref_acc_rad_s2 = ((rc_gimbal_active != 0U) && isfinite(gimbal_cmd_recv.yaw_acc))
+                                     ? gimbal_cmd_recv.yaw_acc
+                                     : 0.0f;
+            }
             float ref_vel_deg_s = ref_vel_rad_s * RadiansToDegrees;
 
             float vel_ff_deg_s = 0.0f;
@@ -617,7 +666,7 @@ static void Gimbal_UpdateYawLock(uint8_t enable_requested)
             g_gimbal_yaw_dbg.acc_ff_nm = acc_ff_nm;
             g_gimbal_yaw_dbg.fric_ff_nm = fric_ff_nm;
             g_gimbal_yaw_dbg.total_ff_nm = total_ff_nm;
-            g_gimbal_yaw_dbg.test_mode_active = 0U;
+            g_gimbal_yaw_dbg.test_mode_active = yaw_mode;
             g_gimbal_yaw_dbg.lock_active = 1U;
             g_gimbal_yaw_dbg.speed_only_active = 0U;
         }
@@ -667,7 +716,8 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
     g_gimbal_big_pitch_dbg.motor_vel_rad_s = (pitch_big_dm_motor != NULL) ? pitch_big_dm_motor->Data.Velocity : 0.0f;
     g_gimbal_big_pitch_dbg.motor_torque_nm = (pitch_big_dm_motor != NULL) ? pitch_big_dm_motor->Data.Torque : 0.0f;
 
-    uint8_t big_pitch_en = (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE) ||
+    uint8_t rc_gimbal_active = (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE) ? 1U : 0U;
+    uint8_t big_pitch_en = (rc_gimbal_active != 0U) ||
                            (g_gimbal_big_pitch_deploy_enable != 0U);
     if ((enable_requested == 0U) || (big_pitch_en == 0U) || !motor_ready)
     {
@@ -675,6 +725,7 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
         s_big_pitch_resting_fold = 0U;
         s_big_pitch_unload_ratio = 1.0f;
         s_big_pitch_was_active = 0U;
+        s_big_pitch_was_hold_mode = 0U;
         s_big_pitch_cmd_vel = 0.0f;
         s_big_pitch_last_ms = now_ms;
         DM_Motor_Set_MIT_Target(pitch_big_dm_motor, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -683,9 +734,36 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
     }
     else
     {
-        float target_pos = Gimbal_Clamp(g_gimbal_big_pitch_deploy_pos,
-                                        GIMBAL_PITCH_BIG_MIN_RAD,
-                                        GIMBAL_PITCH_BIG_MAX_RAD);
+        uint8_t rc_hold_mode = ((rc_gimbal_active != 0U) &&
+                                (gimbal_cmd_recv.big_pitch_state == GIMBAL_BIG_PITCH_HOLD))
+                                   ? 1U
+                                   : 0U;
+        float target_pos;
+        if (rc_hold_mode != 0U)
+        {
+            if (s_big_pitch_was_hold_mode == 0U)
+            {
+                s_big_pitch_hold_pos = Gimbal_Clamp(pos, 0.0f, GIMBAL_PITCH_BIG_MAX_RAD);
+                s_big_pitch_was_hold_mode = 1U;
+            }
+            target_pos = s_big_pitch_hold_pos;
+        }
+        else
+        {
+            s_big_pitch_was_hold_mode = 0U;
+            if (rc_gimbal_active != 0U)
+            {
+                target_pos = (gimbal_cmd_recv.big_pitch_state == GIMBAL_BIG_PITCH_FOLD)
+                                 ? GIMBAL_PITCH_BIG_MIN_RAD
+                                 : GIMBAL_PITCH_BIG_DEPLOY_POS_RAD;
+            }
+            else
+            {
+                target_pos = Gimbal_Clamp(g_gimbal_big_pitch_deploy_pos,
+                                          GIMBAL_PITCH_BIG_MIN_RAD,
+                                          GIMBAL_PITCH_BIG_MAX_RAD);
+            }
+        }
 
         /* 首次使能瞬间从当前编码器位置平滑起步，杜绝满力弹射 */
         if (s_big_pitch_was_active == 0U)
@@ -694,10 +772,15 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
             s_big_pitch_cmd_vel = 0.0f;
             s_big_pitch_last_ms = now_ms;
             s_big_pitch_was_active = 1U;
-            if ((target_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f)) && (pos <= 0.05f))
+            if (((rc_hold_mode != 0U) || (target_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f))) && (pos <= 0.05f))
             {
+                /* 已经在底限位上时直接零力矩保持，避免无意义的抬起或发热 */
                 s_big_pitch_resting_fold = 1U;
                 s_big_pitch_unload_ratio = 0.0f;
+            }
+            else if ((rc_hold_mode != 0U) && (pos >= GIMBAL_PITCH_BIG_HOLD_ENTER_RAD))
+            {
+                s_big_pitch_holding_stop = 1U;
             }
         }
 
@@ -705,25 +788,32 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
         s_big_pitch_last_ms = now_ms;
         if (dt_s > 0.05f) dt_s = 0.05f;
 
-        /* 1. 顶限位保持状态机（目标 >= 1.30、实测到位且已基本减速完成时进入，高速展开也不砸限位） */
+        /* 1. 顶限位保持状态机（安全保护档维持现状；正常展开目标 >= 1.30 且减速到位时进入） */
         uint8_t prev_holding = s_big_pitch_holding_stop;
-        if (target_pos < GIMBAL_PITCH_BIG_HOLD_ENTER_RAD)
+        if (rc_hold_mode == 0U)
         {
-            s_big_pitch_holding_stop = 0U;
-        }
-        else if (s_big_pitch_holding_stop == 0U)
-        {
-            if ((pos >= GIMBAL_PITCH_BIG_HOLD_ENTER_RAD) && (fabsf(s_big_pitch_cmd_vel) <= 0.8f))
-            {
-                s_big_pitch_holding_stop = 1U;
-            }
-        }
-        else
-        {
-            if (pos < GIMBAL_PITCH_BIG_HOLD_EXIT_RAD)
+            if (target_pos < GIMBAL_PITCH_BIG_HOLD_ENTER_RAD)
             {
                 s_big_pitch_holding_stop = 0U;
             }
+            else if (s_big_pitch_holding_stop == 0U)
+            {
+                if ((pos >= GIMBAL_PITCH_BIG_HOLD_ENTER_RAD) && (fabsf(s_big_pitch_cmd_vel) <= 0.8f))
+                {
+                    s_big_pitch_holding_stop = 1U;
+                }
+            }
+            else
+            {
+                if (pos < GIMBAL_PITCH_BIG_HOLD_EXIT_RAD)
+                {
+                    s_big_pitch_holding_stop = 0U;
+                }
+            }
+        }
+        else if ((s_big_pitch_holding_stop != 0U) && (pos < GIMBAL_PITCH_BIG_HOLD_EXIT_RAD))
+        {
+            s_big_pitch_holding_stop = 0U;
         }
 
         if ((prev_holding != 0U) && (s_big_pitch_holding_stop == 0U))
@@ -732,24 +822,27 @@ static void Gimbal_UpdateBigPitch(uint8_t enable_requested)
             s_big_pitch_cmd_vel = 0.0f;
         }
 
-        /* 2. 趴低坐底卸载状态机：必须等实测转速真正刹稳 (|vel| <= 0.20 rad/s) 再柔和泄力坐底，杜绝带惯性砸底 */
+        /* 2. 趴低坐底卸载状态机（安全保护档维持现状；折叠目标须等实测转速刹稳再柔和泄力坐底） */
         float vel = (pitch_big_dm_motor != NULL) ? pitch_big_dm_motor->Data.Velocity : 0.0f;
         uint8_t prev_resting = s_big_pitch_resting_fold;
-        if (target_pos > (GIMBAL_PITCH_BIG_MIN_RAD + 0.05f))
+        if (rc_hold_mode == 0U)
         {
-            s_big_pitch_resting_fold = 0U;
-            s_big_pitch_unload_ratio = 1.0f;
-        }
-        else if ((s_big_pitch_resting_fold == 0U) &&
-                 (target_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f)) &&
-                 (s_big_pitch_cmd_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f)) &&
-                 (pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.05f)) &&
-                 (fabsf(s_big_pitch_cmd_vel) <= 0.1f) &&
-                 (fabsf(vel) <= 0.20f))
-        {
-            s_big_pitch_resting_fold = 1U;
-            s_big_pitch_unload_ratio = 1.0f;
-            s_big_pitch_cmd_vel = 0.0f;
+            if (target_pos > (GIMBAL_PITCH_BIG_MIN_RAD + 0.05f))
+            {
+                s_big_pitch_resting_fold = 0U;
+                s_big_pitch_unload_ratio = 1.0f;
+            }
+            else if ((s_big_pitch_resting_fold == 0U) &&
+                     (target_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f)) &&
+                     (s_big_pitch_cmd_pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.01f)) &&
+                     (pos <= (GIMBAL_PITCH_BIG_MIN_RAD + 0.05f)) &&
+                     (fabsf(s_big_pitch_cmd_vel) <= 0.1f) &&
+                     (fabsf(vel) <= 0.20f))
+            {
+                s_big_pitch_resting_fold = 1U;
+                s_big_pitch_unload_ratio = 1.0f;
+                s_big_pitch_cmd_vel = 0.0f;
+            }
         }
 
         if ((prev_resting != 0U) && (s_big_pitch_resting_fold == 0U))
@@ -884,9 +977,9 @@ void GimbalInit(void)
         .motor_type = DM4310,
         .control_mode = MIT,
         .param_limits = {
-            .P_MAX = GIMBAL_DM4310_P_MAX,
-            .V_MAX = GIMBAL_DM4310_V_MAX,
-            .T_MAX = GIMBAL_DM4310_T_MAX,
+            .P_MAX = GIMBAL_YAW_P_MAX,
+            .V_MAX = GIMBAL_YAW_V_MAX,
+            .T_MAX = GIMBAL_YAW_T_MAX,
         },
         .pos_min = 0.0f,
         .pos_max = 0.0f,
@@ -984,9 +1077,11 @@ void GimbalTask(void)
         }
     }
 
-    /* 仅在应用层表达使能/失能意图，所有 CAN 报文统一由 CAN_Task -> DM_Motor_Control() 串行发送 */
-    uint8_t enable_requested = ((g_gimbal_dm_bench_enable != 0U) ||
-                                (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE))
+    /* 遥控器在线且拨入急停/互锁时 (rc_estop == 1) 拥有一票否决权，立即硬件失能；
+     * 遥控器离线时 (rc_estop == 0) 保留 g_gimbal_dm_bench_enable 供 VS 单轴台架调试。 */
+    uint8_t enable_requested = ((gimbal_cmd_recv.rc_estop == 0U) &&
+                                ((g_gimbal_dm_bench_enable != 0U) ||
+                                 (gimbal_cmd_recv.gimbal_mode != GIMBAL_ZERO_FORCE)))
                                    ? 1U
                                    : 0U;
     for (uint8_t i = 0U; i < 3U; ++i)

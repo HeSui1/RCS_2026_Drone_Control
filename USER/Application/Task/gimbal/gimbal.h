@@ -14,11 +14,12 @@ typedef enum
     GIMBAL_GYRO_MODE,      // IMU 反馈模式
 } gimbal_mode_e;
 
-/* 大 Pitch（折叠机构臂）目标状态：折叠水平收纳 / 正常垂直展开 */
+/* 大 Pitch（折叠机构臂）目标状态：折叠坐底 / 正常展开 / 原地锁定保护 */
 typedef enum
 {
-    GIMBAL_BIG_PITCH_FOLD = 0,   // 水平折叠收纳（编码器约 0.0 rad）
-    GIMBAL_BIG_PITCH_DEPLOY = 1, // 垂直竖直展开（编码器约 1.4 rad，带机械限位）
+    GIMBAL_BIG_PITCH_FOLD = 0,   // 折叠趴低并坐底卸载（0.10 -> 0.01 rad，零发热）
+    GIMBAL_BIG_PITCH_DEPLOY = 1, // 垂直竖直展开并高刚度锁顶（1.33 -> 1.34 rad）
+    GIMBAL_BIG_PITCH_HOLD = 2,   // 安全保护档：原地锁住当前姿态不动
 } gimbal_big_pitch_state_e;
 
 /* 保持原消息字段、顺序和 1 字节打包，不扩散到其他类型。 */
@@ -33,6 +34,8 @@ typedef struct
     float pitch_acc;
     float chassis_rotate_wz;
     gimbal_mode_e gimbal_mode;
+    gimbal_big_pitch_state_e big_pitch_state;
+    uint8_t rc_estop; /* 1: 遥控器在线且拨入急停/互锁，一票否决强制硬件失能 */
 } Gimbal_Ctrl_Cmd_s;
 
 typedef struct
@@ -51,22 +54,26 @@ typedef struct
 #define GIMBAL_YAW_CAN_HANDLE           (&hfdcan1)
 #define GIMBAL_YAW_TX_ID                0x0AU
 #define GIMBAL_YAW_RX_ID                0x01U
+#define GIMBAL_YAW_P_MAX                12.5f    /* rad (与 Yaw 上位机 PMAX=12.5 一致) */
+#define GIMBAL_YAW_V_MAX                10.0f    /* rad/s (与 Yaw 上位机 VMAX=10 一致，覆盖 8 rad/s 峰值留裕量) */
+#define GIMBAL_YAW_T_MAX                10.0f    /* N*m (与 Yaw 上位机 TMAX=10 一致) */
 #define GIMBAL_YAW_DIR                  (1.0f)   /* +1: 电机正向(逆时针左转)与 FLU Yaw+ 一致 */
-#define GIMBAL_YAW_SPEED_TEST_MAX_DS    (120.0f) /* Yaw 速度测试硬限幅 (deg/s) */
-#define GIMBAL_YAW_VEL_FF_MAX_DS        (100.0f) /* Yaw 速度前馈硬限幅 (deg/s) */
+#define GIMBAL_YAW_FOLD_ALIGN_TOL_RAD   (3.0f * DegreesToRadians) /* 允许开始折叠的对准误差阈值 (±3°) */
+#define GIMBAL_PITCH_BIG_YAW_UNLOCK_RAD (0.85f)  /* 大 Pitch 抬过此高度后解锁 Yaw (rad，实测无干涉 0.75，留 0.10 裕量) */
+#define GIMBAL_YAW_SPEED_TEST_MAX_DS    (300.0f) /* Yaw 速度测试硬限幅 (deg/s) */
+#define GIMBAL_YAW_VEL_FF_MAX_DS        (300.0f) /* Yaw 速度前馈硬限幅 (deg/s) */
 #define GIMBAL_YAW_ACC_FF_MAX_NM        (1.2f)   /* Yaw 加速度/惯量力矩前馈硬限幅 (N*m) */
 #define GIMBAL_YAW_FRIC_FF_MAX_NM       (0.8f)   /* Yaw 摩擦/粘滞力矩前馈硬限幅 (N*m) */
 #define GIMBAL_YAW_TOTAL_FF_MAX_NM      (2.5f)   /* Yaw 总力矩前馈硬限幅 (N*m) */
 
 /* F405 实车参数原值宏（自动按 RadiansToDegrees 换算进 H7 deg/s 链路，可直接改此处） */
-#define GIMBAL_F405_YAW_KP_RAD_PER_DEG  (0.20f)  /* rad/s per deg -> 11.46 (deg/s)/deg */
-#define GIMBAL_F405_YAW_KI_RAD_PER_DEGS (0.02f)  /* rad/s per deg*s -> 1.146 (deg/s)/(deg*s) */
-#define GIMBAL_F405_YAW_I_LIMIT_RAD_S   (0.08f)  /* rad/s -> 4.58 deg/s */
-#define GIMBAL_F405_YAW_SPD_LIMIT_RAD_S (80.0f * DegreesToRadians) /* rad/s -> 80.0 deg/s */
-#define GIMBAL_F405_YAW_SPD_KI_NM_RAD   (1.50f)  /* N*m/rad -> 0.0262 N*m/(deg*s) */
+#define GIMBAL_F405_YAW_KP_RAD_PER_DEG  (8.0f * DegreesToRadians)   /* rad/s per deg -> 8.0 (deg/s)/deg (实测整定) */
+#define GIMBAL_F405_YAW_KI_RAD_PER_DEGS (0.5f * DegreesToRadians)   /* rad/s per deg*s -> 0.5 (deg/s)/(deg*s) (实测整定) */
+#define GIMBAL_F405_YAW_I_LIMIT_RAD_S   (0.08f)                     /* rad/s -> 4.58 deg/s */
+#define GIMBAL_F405_YAW_SPD_LIMIT_RAD_S (650.0f * DegreesToRadians) /* rad/s -> 650.0 deg/s (实测整定，底层受 VMAX=10 限幅) */
+#define GIMBAL_F405_YAW_SPD_KI_NM_DEG   (0.03f)  /* N*m/(deg/s*s)，实测整定 */
 #define GIMBAL_F405_YAW_SPD_I_LIM_NM    (0.65f)  /* N*m */
-#define GIMBAL_F405_YAW_SPD_DB_RAD_S    (0.01f)  /* rad/s -> 0.573 deg/s */
-#define GIMBAL_F405_YAW_MIT_KD          (2.5f)   /* N*m/(rad/s) */
+#define GIMBAL_F405_YAW_MIT_KD          (2.5f)   /* N*m/(rad/s)，实测 2.9 边缘尖叫，锁定 2.5 */
 
 #define GIMBAL_F405_PITCH_KP_RAD_DEG    (23.0f * DegreesToRadians)  /* rad/s per deg -> 23.0 (deg/s)/deg (实测整定) */
 #define GIMBAL_F405_PITCH_KI_RAD_DEGS   (2.0f * DegreesToRadians)   /* rad/s per deg*s -> 2.0 (deg/s)/(deg*s) (实测整定) */
@@ -141,6 +148,7 @@ typedef struct
 #define GIMBAL_PITCH_BIG_V_MAX          4.0f     /* rad/s (与大 Pitch 上位机 VMAX=4 一致) */
 #define GIMBAL_PITCH_BIG_T_MAX          10.0f    /* N*m (与大 Pitch 上位机 TMAX=10 一致) */
 #define GIMBAL_PITCH_BIG_MIN_RAD        (0.10f)  /* 折叠/钻洞保守下限 (rad，实测底限位 0.01，钻洞 0.06) */
+#define GIMBAL_PITCH_BIG_DEPLOY_POS_RAD (1.33f)  /* 展开目标位置 (rad) */
 #define GIMBAL_PITCH_BIG_MAX_RAD        (1.34f)  /* 垂直竖直展开机械限位 (rad，实测 1.34) */
 #define GIMBAL_PITCH_BIG_HOLD_ENTER_RAD (1.30f)  /* 进入顶限位纯力矩保持阈值 (rad，距 1.34 留 0.04 裕量) */
 #define GIMBAL_PITCH_BIG_HOLD_EXIT_RAD  (1.26f)  /* 退出保持迟滞阈值 (rad，0.04 rad 迟滞防抖) */
@@ -241,7 +249,7 @@ extern Gimbal_PitchLock_Debug_t g_gimbal_pitch_dbg;
 
 /* Yaw 轴独立 IMU 闭环调试入口（默认 0 锁零力矩） */
 extern volatile uint8_t g_gimbal_yaw_lock_enable;         /* 0: Yaw锁零力矩; 1: 开启 Yaw IMU 闭环 */
-extern volatile uint8_t g_gimbal_yaw_test_mode;           /* 0: 角度闭环; 1: 纯速度测试(退出自动同步当前角防回甩) */
+extern volatile uint8_t g_gimbal_yaw_test_mode;           /* 0: 角度闭环; 1: 纯速度测试; 2: 正弦波变速旋转验收 (±30°, 0.5Hz) */
 extern volatile float g_gimbal_yaw_target_deg;            /* Yaw 多圈连续目标角 (deg, 左转正) */
 extern volatile float g_gimbal_yaw_target_speed_deg_s;    /* Yaw 纯速度测试目标角速度 (deg/s, 左转正) */
 extern volatile float g_gimbal_yaw_ff_torque_nm;          /* Yaw 附加常值前馈力矩 (N*m, 默认 0) */
